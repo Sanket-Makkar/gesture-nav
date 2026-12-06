@@ -2,15 +2,22 @@
 
 import time
 import argparse
+from pathlib import Path
+from collections import deque
+
 import cv2
+import numpy as np
 
 from runtime import GestureRuntime
-from model import WINDOW_SIZE
+from model import WINDOW_SIZE, CLASSES
 
 
 CAMERA_FPS = 30
 CAMERA_WIDTH = 640
 CAMERA_HEIGHT = 480
+PANEL_WIDTH = 420
+LATENCY_HISTORY = 120
+CONFIDENCE_THRESHOLD = 0.50
 
 # hand skeleton connections
 CONNECTIONS = [
@@ -23,9 +30,21 @@ CONNECTIONS = [
 ]
 
 GREEN = (180, 230, 85)
+BLUE = (225, 160, 85)
+ORANGE = (75, 170, 255)
+RED = (90, 90, 230)
 WHITE = (240, 240, 240)
-GRAY = (175, 175, 175)
+GRAY = (165, 165, 165)
+BACKGROUND = (26, 28, 30)
+TRACK = (55, 57, 60)
 FONT = cv2.FONT_HERSHEY_SIMPLEX
+
+
+def text(frame, value, x, y, color=WHITE, scale=0.5):
+    cv2.putText(
+        frame, str(value), (x, y),
+        FONT, scale, color, 1, cv2.LINE_AA
+    )
 
 
 # draw hand skeleton over camera feed
@@ -44,65 +63,165 @@ def draw_hand(frame, landmarks):
         cv2.circle(frame, point, 2, WHITE, -1, cv2.LINE_AA)
 
 
-# draw runtime stats and gesture prediction
-def draw_panel(frame, runtime, fps):
-    overlay = frame.copy()
-    cv2.rectangle(overlay, (12, 12), (282, 280), (15, 15, 15), -1)
-    cv2.addWeighted(overlay, 0.8, frame, 0.2, 0, frame)
+# draw rolling inference latency
+def draw_latency(panel, history):
+    left, right = 18, PANEL_WIDTH - 18
+    top, bottom = 389, panel.shape[0] - 15
 
-    cv2.putText(frame, "GESTURE NAVIGATION", (25, 36),
-                FONT, 0.5, GREEN, 1, cv2.LINE_AA)
+    if bottom <= top:
+        return
 
-    stats = {
-        "FPS": f"{fps:.1f}",
-        "Device": str(runtime.device).upper(),
-        "Buffer": f"{len(runtime.landmark_window)}/{WINDOW_SIZE}",
-        "Spatial": f"{runtime.latency.get('Spatial', 0):.2f} ms",
-        "Temporal": f"{runtime.latency.get('Temporal', 0):.2f} ms",
-        "Total": f"{runtime.latency.get('Total', 0):.2f} ms"
-    }
+    cv2.rectangle(panel, (left, top), (right, bottom), TRACK, 1)
 
-    for i, (label, value) in enumerate(stats.items()):
-        y = 65 + i * 23
+    if not history:
+        text(panel, "Waiting for first prediction...",
+             left + 12, top + 28, GRAY, 0.43)
+        return
 
-        cv2.putText(frame, label, (25, y),
-                    FONT, 0.45, GRAY, 1, cv2.LINE_AA)
+    frame_budget = 1000 / CAMERA_FPS
+    max_ms = max(40.0, max(row[0] for row in history) * 1.15)
 
-        cv2.putText(frame, value, (170, y),
-                    FONT, 0.45, WHITE, 1, cv2.LINE_AA)
+    def y_position(ms):
+        return bottom - int(
+            min(ms, max_ms) / max_ms * (bottom - top)
+        )
 
-    cv2.line(frame, (25, 194), (269, 194), GRAY, 1)
+    # 30 FPS processing budget
+    budget_y = y_position(frame_budget)
+    cv2.line(panel, (left, budget_y), (right, budget_y), RED, 1)
+    text(panel, f"{frame_budget:.1f} ms",
+         right - 65, budget_y - 5, RED, 0.35)
 
-    # display prediction once buffer is full
-    if runtime.prediction is not None:
-        label = runtime.prediction["label"]
-        confidence = runtime.prediction["confidence"]
+    # plot total, MediaPipe and CNN latency
+    for column, color in [
+        (0, GREEN),
+        (1, BLUE),
+        (2, ORANGE)
+    ]:
+        points = []
 
-        cv2.putText(frame, label, (25, 220),
-                    FONT, 0.65, WHITE, 1, cv2.LINE_AA)
+        for i, values in enumerate(history):
+            x = right - int(
+                (len(history) - 1 - i)
+                * (right - left) / (LATENCY_HISTORY - 1)
+            )
+            points.append((x, y_position(values[column])))
 
-        cv2.putText(frame, f"{confidence:.1%}", (25, 242),
-                    FONT, 0.45, GREEN, 1, cv2.LINE_AA)
+        if len(points) > 1:
+            cv2.polylines(
+                panel,
+                [np.array(points, dtype=np.int32)],
+                False, color, 2, cv2.LINE_AA
+            )
 
-        # confidence bar
-        cv2.rectangle(frame, (25, 253), (269, 262), GRAY, -1)
-        cv2.rectangle(frame, (25, 253),
-                      (25 + int(244 * confidence), 262), GREEN, -1)
+    text(panel, f"{max_ms:.0f} ms", left + 5, top + 13, GRAY, 0.34)
 
-    else:
-        cv2.putText(frame, "Filling buffer...", (25, 225),
-                    FONT, 0.5, GRAY, 1, cv2.LINE_AA)
 
-    # runtime status
-    h, w = frame.shape[:2]
-    status = "Hand detected" if runtime.landmarks is not None else "No hand"
+# draw predictions, probabilities and performance panel
+def draw_panel(frame, runtime, fps, history):
+    panel = np.full(
+        (frame.shape[0], PANEL_WIDTH, 3),
+        BACKGROUND, dtype=np.uint8
+    )
 
-    cv2.putText(frame, status, (12, h - 15),
-                FONT, 0.5, GREEN, 1, cv2.LINE_AA)
+    text(panel, "GESTURE NAVIGATION", 18, 29, GREEN, 0.65)
+
+    text(
+        panel,
+        f"FPS {fps:.1f}/{CAMERA_FPS}   |   CNN {str(runtime.device).upper()}   |   "
+        f"BUFFER {len(runtime.landmark_window)}/{WINDOW_SIZE}",
+        18, 52, GRAY, 0.42
+    )
+
+    status = "HAND DETECTED" if runtime.landmarks is not None else "NO HAND"
+    text(panel, status, 18, 73,
+         GREEN if runtime.landmarks is not None else ORANGE, 0.44)
 
     if not runtime.trained:
-        cv2.putText(frame, "UNTRAINED MODEL", (12, h - 38),
-                    FONT, 0.5, (0, 180, 255), 1, cv2.LINE_AA)
+        text(panel, "UNTRAINED MODEL", 260, 73, ORANGE, 0.42)
+
+    # main prediction
+    text(panel, "CURRENT PREDICTION", 18, 101, GRAY, 0.43)
+
+    prediction = runtime.prediction
+    probabilities = [0.0] * len(CLASSES)
+    selected_index = -1
+
+    if prediction is not None and runtime.trained:
+        probabilities = prediction["probabilities"]
+
+        raw_index = int(np.argmax(probabilities))
+        raw_confidence = probabilities[raw_index]
+
+        accepted = (
+            raw_index == 0
+            or (
+                runtime.landmarks is not None
+                and raw_confidence >= CONFIDENCE_THRESHOLD
+            )
+        )
+
+        selected_index = raw_index if accepted else 0
+        selected_label = CLASSES[selected_index]
+
+        text(panel, selected_label, 18, 133, WHITE, 0.85)
+
+        if accepted:
+            text(panel, f"{raw_confidence:.1%} confidence",
+                 18, 155, GREEN, 0.52)
+        else:
+            text(
+                panel,
+                f"No gesture accepted ({raw_confidence:.1%} raw)",
+                18, 155, ORANGE, 0.45
+            )
+
+    elif prediction is not None:
+        text(panel, "Model not trained", 18, 133, ORANGE, 0.65)
+
+    else:
+        text(panel, "Filling buffer...", 18, 133, WHITE, 0.65)
+
+    cv2.line(panel, (18, 169), (PANEL_WIDTH - 18, 169), TRACK, 1)
+
+    # confidence bars for every class
+    text(panel, "CLASS PROBABILITIES", 18, 190, GRAY, 0.43)
+
+    for i, (label, probability) in enumerate(zip(CLASSES, probabilities)):
+        y = 211 + i * 21
+        selected = i == selected_index
+
+        text(panel, label, 18, y,
+             WHITE if selected else GRAY, 0.43)
+
+        cv2.rectangle(panel, (143, y - 11), (321, y + 1), TRACK, -1)
+
+        width = int(178 * probability)
+        if width > 0:
+            cv2.rectangle(
+                panel, (143, y - 11), (143 + width, y + 1),
+                GREEN if selected else BLUE, -1
+            )
+
+        text(panel, f"{probability:.1%}", 334, y,
+             GREEN if selected else WHITE, 0.41)
+
+    # latency summary and graph
+    cv2.line(panel, (18, 351), (PANEL_WIDTH - 18, 351), TRACK, 1)
+
+    text(panel, "INFERENCE LATENCY", 18, 371, GRAY, 0.43)
+
+    total = runtime.latency.get("Total", 0)
+    spatial = runtime.latency.get("Spatial", 0)
+    temporal = runtime.latency.get("Temporal", 0)
+
+    text(panel, f"Total {total:.1f}", 18, 384, GREEN, 0.38)
+    text(panel, f"MediaPipe {spatial:.1f}", 134, 384, BLUE, 0.38)
+    text(panel, f"CNN {temporal:.1f} ms", 296, 384, ORANGE, 0.38)
+
+    draw_latency(panel, history)
+
+    return cv2.hconcat([frame, panel])
 
 
 def demo(device=None, camera_id=0):
@@ -114,8 +233,8 @@ def demo(device=None, camera_id=0):
     camera.set(cv2.CAP_PROP_FRAME_HEIGHT, CAMERA_HEIGHT)
     camera.set(cv2.CAP_PROP_FPS, CAMERA_FPS)
 
-    frame_interval = 1 / CAMERA_FPS
     fps = 0
+    latency_history = deque(maxlen=LATENCY_HISTORY)
 
     try:
         if not camera.isOpened():
@@ -130,23 +249,34 @@ def demo(device=None, camera_id=0):
                 break
 
             # run inference
-            runtime.process_frame(frame)
+            prediction = runtime.process_frame(frame)
+
+            if prediction is not None:
+                latency_history.append((
+                    runtime.latency["Total"],
+                    runtime.latency["Spatial"],
+                    runtime.latency["Temporal"]
+                ))
 
             # visualize results
             draw_hand(frame, runtime.landmarks)
-            draw_panel(frame, runtime, fps)
+            display = draw_panel(frame, runtime, fps, latency_history)
 
-            cv2.imshow("Gesture Navigation", frame)
+            cv2.imshow("Gesture Navigation", display)
 
-            if cv2.waitKey(1) & 0xFF == ord("q"):
+            key = cv2.waitKey(1) & 0xFF
+
+            if key == ord("q"):
                 break
 
-            # cap the loop at 30 fps
-            elapsed = time.perf_counter() - start
-            time.sleep(max(0, frame_interval - elapsed))
+            if key == ord("s"):
+                Path("figures").mkdir(exist_ok=True)
+                cv2.imwrite("figures/demo_snapshot.png", display)
+                print("Saved figures/demo_snapshot.png")
 
-            # measure and smooth actual fps
-            current_fps = 1 / (time.perf_counter() - start)
+            # measure actual processing FPS
+            elapsed = time.perf_counter() - start
+            current_fps = 1 / elapsed if elapsed > 0 else 0
             fps = 0.9 * fps + 0.1 * current_fps
 
     finally:

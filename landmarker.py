@@ -1,3 +1,4 @@
+
 """MediaPipe hand landmark extraction."""
 
 import time
@@ -21,7 +22,6 @@ class HandLandmarker:
 
     def __init__(self):
         WEIGHTS_PATH.parent.mkdir(exist_ok=True)
-
         if not WEIGHTS_PATH.exists():
             print("Downloading MediaPipe weights...")
             temporary = WEIGHTS_PATH.with_suffix(".part")
@@ -30,7 +30,8 @@ class HandLandmarker:
 
         options = mp.tasks.vision.HandLandmarkerOptions(
             base_options=mp.tasks.BaseOptions(
-                model_asset_path=str(WEIGHTS_PATH)
+                model_asset_path=str(WEIGHTS_PATH),
+                delegate=mp.tasks.BaseOptions.Delegate.CPU
             ),
             running_mode=mp.tasks.vision.RunningMode.VIDEO,
             num_hands=1
@@ -43,7 +44,6 @@ class HandLandmarker:
 
     def detect(self, frame):
         """Return a (21, 3) landmark array or None."""
-
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
 
@@ -57,7 +57,6 @@ class HandLandmarker:
 
         if not result.hand_landmarks:
             return None
-
         return np.array(
             [[p.x, p.y, p.z] for p in result.hand_landmarks[0]],
             dtype=np.float32

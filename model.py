@@ -6,15 +6,15 @@ import torch.nn.functional as F
 
 INPUT_DIM = 63
 HIDDEN_DIM = 32
-WINDOW_SIZE = 32
-SAMPLE_FPS = 12
+WINDOW_SIZE = 15
 
 CLASSES = [
     "No Gesture",
     "Swipe Left",
     "Swipe Right",
-    "Open Twice",
-    "Grab"
+    "Zoom In",
+    "Grab",
+    "Open Twice"
 ]
 
 
@@ -33,15 +33,13 @@ class GestureCNN(nn.Module):
             nn.Linear(input_dim, hidden_dim),
             nn.ReLU()
         )
-        
+
         self.temporal = nn.Sequential(
             CausalConv1d(hidden_dim, hidden_dim, 5),
             nn.ReLU(),
             CausalConv1d(hidden_dim, hidden_dim, 3, dilation=2),
             nn.ReLU(),
             CausalConv1d(hidden_dim, hidden_dim, 3, dilation=4),
-            nn.ReLU(),
-            CausalConv1d(hidden_dim, hidden_dim, 3, dilation=8),
             nn.ReLU()
         )
 
@@ -52,13 +50,17 @@ class GestureCNN(nn.Module):
         x = self.temporal(x.transpose(1, 2))
         return self.classifier(x[:, :, -1])
 
+
 def get_model(**kwargs):
     return GestureCNN(**kwargs)
 
+
 def load_model(weights_path=None, device="cpu"):
     model = get_model()
+
     if weights_path is not None:
         model.load_state_dict(
             torch.load(weights_path, map_location="cpu", weights_only=True)
         )
+
     return model.to(device).eval()

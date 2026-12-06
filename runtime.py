@@ -10,28 +10,25 @@ import torch
 from model import load_model, INPUT_DIM, WINDOW_SIZE, CLASSES
 from landmarker import HandLandmarker
 
-# where we store the model post training
-MODEL_PATH = Path(__file__).resolve().parent / "weights/gesture_cnn.pt"
+
+MODEL_PATH = Path(__file__).resolve().parent / "weights/gesture_cnn_15f.pt"
 
 
 class GestureRuntime:
     def __init__(self, device=None):
-        # use metal if available
         self.device = torch.device(
             device or ("mps" if torch.backends.mps.is_available() else "cpu")
         )
 
-        # load trained weights if available, otherwise run in untrained mode
+        # load trained weights if available
         self.trained = MODEL_PATH.exists()
         self.model = load_model(
             MODEL_PATH if self.trained else None, self.device
         )
 
-        # initialize landmarker and ring buffer
         self.landmarker = HandLandmarker()
         self.landmark_window = deque(maxlen=WINDOW_SIZE)
 
-        # runtime state
         self.landmarks = None
         self.prediction = None
         self.latency = {}
@@ -43,30 +40,29 @@ class GestureRuntime:
         # extract landmarks from incoming frame
         self.landmarks = self.landmarker.detect(frame)
 
-        # update ring buffer, zero fill if no hand detected
         coordinates = (
             self.landmarks.flatten()
             if self.landmarks is not None
             else np.zeros(INPUT_DIM, dtype=np.float32)
         )
+
         self.landmark_window.append(coordinates)
 
         spatial_end = time.perf_counter()
         self.latency = {"Spatial": (spatial_end - start) * 1000}
 
-        # wait until ring buffer is full before running temporal inference
+        # wait until the ring buffer is full
         if len(self.landmark_window) < WINDOW_SIZE:
             return None
 
-        # construct input tensor (batch, time, features)
+        # construct input (batch, time, features)
         sequence = torch.from_numpy(np.stack(self.landmark_window))
         sequence = sequence.unsqueeze(0).to(self.device)
 
-        # run inference over the entire updated window
+        # predict using the latest 15 frames
         probabilities = self.model(sequence).softmax(dim=-1)[0].cpu()
         index = probabilities.argmax().item()
 
-        # package prediction for the application
         self.prediction = {
             "label": CLASSES[index],
             "confidence": probabilities[index].item(),
@@ -75,7 +71,6 @@ class GestureRuntime:
             "trained": self.trained
         }
 
-        # record inference latency in ms
         end = time.perf_counter()
         self.latency.update({
             "Temporal": (end - spatial_end) * 1000,
