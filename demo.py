@@ -7,471 +7,270 @@ import cv2
 import mediapipe as mp
 import numpy as np
 import torch
-import torch.nn as nn
-import torch.nn.functional as F
+from torch import nn
+from torch.nn import functional as F
 
 
 # ============================================================
-# CONFIG
+# SETTINGS
 # ============================================================
 
 ROOT = Path(__file__).resolve().parent
-
 WEIGHTS = ROOT / "weights/gesture_cnn_120f_7class (2).pt"
 HAND_MODEL = ROOT / "weights/hand_landmarker.task"
 
-CLASSES = [
-    "No Gesture",
-    "Swipe Left",
-    "Swipe Right",
-    "Open Twice",
-    "Grab",
-    "Swipe Up",
-    "Swipe Down",
+NAMES = [
+    "No Gesture", "Swipe Left", "Swipe Right",
+    "Open Twice", "Grab", "Swipe Up", "Swipe Down"
 ]
 
-MODEL_FRAMES = 120
-
-# Actual camera frames used in a 120-frame window.
-# Press W to cycle through these modes.
+FRAMES = 120
 FRAME_OPTIONS = (30, 40, 20, 120)
-OBSERVED_FRAMES = 120
+PREDICT_EVERY = 0.15
+EMA_WEIGHT = 0.80
+MIN_TRACKED = 0.10
 
-PREDICT_EVERY = 0.1
-PREDICTION_EMA = 0.80
+COOLDOWN = 1.0
+RELEASE_TIME = 0.25
+NEUTRAL_COUNT = 2
 
-COOLDOWN_SECONDS = 0.65
-EVENT_DISPLAY_SECONDS = 0.90
-
-# After resetting to 120 no-hand frames, wait until at
-# least this fraction has been replaced by tracked frames.
-MIN_TRACKED_FRACTION = 0.60
-
-
-# ============================================================
-# LIGHTER CONFIDENCE THRESHOLDS
-# (minimum confidence, minimum margin)
-# ============================================================
-
-ACTION_THRESHOLDS = {
-    1: (0.60, 0.04),  # Swipe Left
-    2: (0.60, 0.04),  # Swipe Right
-    3: (0.45, 0.12),  # Open Twice
-    4: (0.60, 0.10),  # Grab
-    5: (0.45, 0.18),  # Swipe Up
-    6: (0.53, 0.22),  # Swipe Down
+# Confidence, margin. Grab (4) is intentionally absent.
+THRESHOLDS = {
+    1: (0.60, 0.04),
+    2: (0.60, 0.04),
+    3: (0.45, 0.12),
+    5: (0.45, 0.18),
+    6: (0.53, 0.22),
 }
 
+ACTIONS = tuple(THRESHOLDS)
+
 
 # ============================================================
-# MODEL
+# CNN - SAME CHECKPOINT KEYS AND ARCHITECTURE
 # ============================================================
 
 class CausalConv1d(nn.Conv1d):
     def forward(self, x):
-        padding = (
-            (self.kernel_size[0] - 1)
-            * self.dilation[0]
-        )
-
-        return super().forward(
-            F.pad(x, (padding, 0))
-        )
+        p = (self.kernel_size[0] - 1) * self.dilation[0]
+        return super().forward(F.pad(x, (p, 0)))
 
 
 class GestureCNN(nn.Module):
-    def __init__(self, hidden_dim):
+    def __init__(self, hidden):
         super().__init__()
+        self.projection = nn.Sequential(nn.Linear(63, hidden), nn.ReLU())
 
-        self.projection = nn.Sequential(
-            nn.Linear(63, hidden_dim),
-            nn.ReLU(),
-        )
+        layers = [CausalConv1d(hidden, hidden, 5), nn.ReLU()]
+        for d in (2, 4, 8, 16, 32):
+            layers += [CausalConv1d(hidden, hidden, 3, dilation=d), nn.ReLU()]
 
-        self.temporal = nn.Sequential(
-            CausalConv1d(hidden_dim, hidden_dim, 5),
-            nn.ReLU(),
-
-            CausalConv1d(
-                hidden_dim, hidden_dim, 3, dilation=2
-            ),
-            nn.ReLU(),
-
-            CausalConv1d(
-                hidden_dim, hidden_dim, 3, dilation=4
-            ),
-            nn.ReLU(),
-
-            CausalConv1d(
-                hidden_dim, hidden_dim, 3, dilation=8
-            ),
-            nn.ReLU(),
-
-            CausalConv1d(
-                hidden_dim, hidden_dim, 3, dilation=16
-            ),
-            nn.ReLU(),
-
-            CausalConv1d(
-                hidden_dim, hidden_dim, 3, dilation=32
-            ),
-            nn.ReLU(),
-        )
-
-        self.classifier = nn.Linear(
-            hidden_dim, 7
-        )
+        self.temporal = nn.Sequential(*layers)
+        self.classifier = nn.Linear(hidden, 7)
 
     def forward(self, x):
-        x = self.projection(x)
-        x = self.temporal(x.transpose(1, 2))
-        return self.classifier(x[:, :, -1])
+        x = self.projection(x).transpose(1, 2)
+        return self.classifier(self.temporal(x)[:, :, -1])
 
 
 def load_model():
-    checkpoint = torch.load(
-        WEIGHTS,
-        map_location="cpu",
-        weights_only=True,
-    )
+    checkpoint = torch.load(WEIGHTS, map_location="cpu", weights_only=True)
 
     state = checkpoint
-
-    for key in (
-        "model_state_dict",
-        "state_dict",
-        "model",
-        "weights",
-    ):
-        if (
-            isinstance(checkpoint, dict)
-            and isinstance(checkpoint.get(key), dict)
-        ):
+    for key in ("model_state_dict", "state_dict", "model", "weights"):
+        if isinstance(checkpoint, dict) and isinstance(checkpoint.get(key), dict):
             state = checkpoint[key]
             break
 
-    if all(k.startswith("module.") for k in state):
-        state = {
-            k.removeprefix("module."): v
-            for k, v in state.items()
-        }
+    state = {k.removeprefix("module."): v for k, v in state.items()}
+    hidden = state["projection.0.weight"].shape[0]
 
-    hidden_dim = int(
-        state["projection.0.weight"].shape[0]
-    )
-
-    model = GestureCNN(hidden_dim)
+    model = GestureCNN(hidden)
     model.load_state_dict(state, strict=True)
     model.eval()
 
+    print(f"Loaded {WEIGHTS.name} | hidden={hidden}")
     return model
 
 
 # ============================================================
-# BUFFER
+# BUFFER AND CLASSIFICATION
 # ============================================================
 
-def add_frame(buffer, features, detected, count):
-    """
-    Insert a real camera observation into the buffer.
-    Repetition is used only to produce 120 model frames.
-    """
-    repeats = MODEL_FRAMES // count
-
-    for _ in range(repeats):
-        buffer.append((
-            features.copy(),
-            detected,
-        ))
+def add_frame(buffer, features, detected, observed):
+    for _ in range(FRAMES // observed):
+        buffer.append((features.copy(), detected))
 
 
-def erase_buffer_to_no_hand(buffer):
-    """
-    IMMEDIATELY replace all 120 entries with the same
-    representation used when MediaPipe detects no hand.
-
-    No waiting for the next camera frame.
-    No copying a previous hand pose.
-    """
-    empty = np.zeros(
-        63,
-        dtype=np.float32,
-    )
-
+def clear_to_no_hand(buffer):
     buffer.clear()
-
-    for _ in range(MODEL_FRAMES):
-        buffer.append((
-            empty.copy(),
-            False,
-        ))
-
-    assert len(buffer) == MODEL_FRAMES
+    zero = np.zeros(63, dtype=np.float32)
+    buffer.extend((zero.copy(), False) for _ in range(FRAMES))
 
 
-def predict(model, buffer):
-    sequence = np.stack(
-        [features for features, _ in buffer]
-    ).astype(np.float32)
-
-    tensor = torch.from_numpy(
-        sequence
-    ).unsqueeze(0)
-
+def infer(model, buffer):
+    x = np.stack([features for features, _ in buffer])
     with torch.inference_mode():
-        logits = model(tensor)
-        probabilities = torch.softmax(
-            logits, dim=1
-        )[0].cpu().numpy()
-
-    return probabilities
+        logits = model(torch.from_numpy(x).unsqueeze(0))
+        return logits.softmax(dim=-1)[0].numpy()
 
 
-# ============================================================
-# CONFIDENCE AND MARGIN FILTER
-# ============================================================
+def classify(p):
+    winner = int(np.argmax(p))
 
-def evaluate_gesture(probabilities):
-    """
-    Evaluate gesture confidence and margin.
-
-    Grab (class 4) is completely ignored:
-        - Never triggers an event
-        - Never resets the buffer
-        - Is not reassigned to another gesture
-
-    Returns:
-        gesture_class or None,
-        confidence,
-        margin,
-        rejection_reason
-    """
-
-    # Highest-probability class across all 7 classes.
-    winner = int(np.argmax(probabilities))
-
-    # Ignore No Gesture.
     if winner == 0:
-        return None, 0.0, 0.0, "NO GESTURE"
-
-    # Ignore Grab entirely.
+        return None, "NO GESTURE"
     if winner == 4:
-        return (
-            None,
-            float(probabilities[4]),
-            0.0,
-            "GRAB IGNORED",
-        )
+        return None, "GRAB IGNORED"
 
-    confidence = float(probabilities[winner])
-
-    # Find the strongest competing actionable gesture.
-    # Grab and No Gesture are excluded from margin.
-    runner = max(
-        (
-            cls
-            for cls in range(1, 7)
-            if cls not in (winner, 4)
-        ),
-        key=lambda cls: float(probabilities[cls]),
-    )
-
-    margin = confidence - float(probabilities[runner])
-
-    min_conf, min_margin = ACTION_THRESHOLDS[winner]
+    confidence = float(p[winner])
+    runner = max(float(p[i]) for i in ACTIONS if i != winner)
+    margin = confidence - runner
+    min_conf, min_margin = THRESHOLDS[winner]
 
     if confidence < min_conf:
-        return (
-            None,
-            confidence,
-            margin,
-            "LOW CONFIDENCE",
-        )
-
+        return None, "LOW CONFIDENCE"
     if margin < min_margin:
-        return (
-            None,
-            confidence,
-            margin,
-            "LOW MARGIN",
-        )
+        return None, "LOW MARGIN"
 
-    return (
-        winner,
-        confidence,
-        margin,
-        "ACCEPTED",
-    )
+    return winner, f"{confidence:.0%} / margin {margin:.0%}"
+
+
+# ============================================================
+# THREE-STATE NAVIGATION MACHINE
+# ============================================================
+
+class Navigation:
+    def __init__(self):
+        self.mode = "DEFAULT"
+        self.status = "READY"
+        self.last_event = 0
+        self.event_at = float("-inf")
+        self.events = 0
+        self.no_hand_since = None
+        self.released = False
+        self.neutral = 0
+
+    def set_mode(self, mode):
+        if mode != self.mode:
+            print(f"STATE: {self.mode} -> {mode}")
+        self.mode = mode
+        self.no_hand_since = None
+        self.released = False
+        self.neutral = 0
+        self.status = mode
+
+    def try_rearm(self, now):
+        if (
+            self.mode == "REARMING"
+            and now - self.event_at >= COOLDOWN
+            and (self.released or self.neutral >= NEUTRAL_COUNT)
+        ):
+            self.set_mode("DEFAULT")
+
+    def observe(self, detected, now):
+        if self.mode != "REARMING":
+            return
+
+        if detected:
+            self.no_hand_since = None
+        else:
+            if self.no_hand_since is None:
+                self.no_hand_since = now
+            if now - self.no_hand_since >= RELEASE_TIME:
+                self.released = True
+
+        self.try_rearm(now)
+
+    def predict(self, probabilities, now):
+        if self.mode == "PAUSED":
+            return None
+
+        if self.mode == "REARMING":
+            self.neutral = (
+                self.neutral + 1 if np.argmax(probabilities) == 0 else 0
+            )
+            self.try_rearm(now)
+            return None
+
+        gesture, detail = classify(probabilities)
+        self.status = detail
+
+        if gesture is None:
+            return None
+
+        self.last_event = gesture
+        self.event_at = now
+        self.events += 1
+
+        print(f"EVENT #{self.events}: {NAMES[gesture]} | {detail}")
+        self.set_mode("REARMING")
+        return gesture
 
 
 # ============================================================
 # DISPLAY
 # ============================================================
 
-def draw_display(
-    frame,
-    landmarks,
-    smooth,
-    status,
-    event,
-    event_until,
-    count,
-    tracked,
-    now,
-):
+LINKS = [
+    (0, 1), (1, 2), (2, 3), (3, 4),
+    (0, 5), (5, 6), (6, 7), (7, 8),
+    (5, 9), (9, 10), (10, 11), (11, 12),
+    (9, 13), (13, 14), (14, 15), (15, 16),
+    (13, 17), (17, 18), (18, 19), (19, 20),
+    (0, 17)
+]
+
+
+def display(frame, landmarks, scores, nav, observed, tracked, now):
     h, w = frame.shape[:2]
 
-    # Draw hand landmarks.
     if landmarks is not None:
-        points = []
+        pts = [(int(x * w), int(y * h)) for x, y, z in landmarks]
+        for a, b in LINKS:
+            cv2.line(frame, pts[a], pts[b], (100, 225, 100), 2)
+        for pt in pts:
+            cv2.circle(frame, pt, 3, (100, 225, 100), -1)
 
-        for x, y, z in landmarks:
-            px = int(x * w)
-            py = int(y * h)
+    panel = np.full((h, 410, 3), 28, dtype=np.uint8)
 
-            points.append((px, py))
+    def label(s, x, y, color=(235, 235, 235), size=0.43):
+        cv2.putText(panel, str(s), (x, y),
+                    cv2.FONT_HERSHEY_SIMPLEX, size, color, 1, cv2.LINE_AA)
 
-            cv2.circle(
-                frame,
-                (px, py),
-                3,
-                (100, 230, 100),
-                -1,
-            )
+    colors = {
+        "DEFAULT": (100, 225, 100),
+        "REARMING": (80, 175, 255),
+        "PAUSED": (160, 160, 160),
+    }
+    color = colors[nav.mode]
 
-        connections = [
-            (0, 1), (1, 2), (2, 3), (3, 4),
-            (0, 5), (5, 6), (6, 7), (7, 8),
-            (5, 9), (9, 10), (10, 11), (11, 12),
-            (9, 13), (13, 14), (14, 15), (15, 16),
-            (13, 17), (17, 18), (18, 19), (19, 20),
-            (0, 17),
-        ]
+    label(f"MODE: {nav.mode}", 12, 30, color, 0.65)
+    label(f"INPUT: {observed} x {FRAMES // observed}", 12, 57)
+    label(f"TRACKED: {tracked}/{FRAMES}", 12, 81)
+    label(f"STATUS: {nav.status[:30]}", 12, 107, color, 0.38)
 
-        for a, b in connections:
-            cv2.line(
-                frame,
-                points[a],
-                points[b],
-                (100, 230, 100),
-                2,
-            )
-
-    panel = np.full(
-        (h, 410, 3),
-        (28, 28, 28),
-        dtype=np.uint8,
+    current = (
+        NAMES[nav.last_event]
+        if now - nav.event_at < 0.9 else "No Gesture"
     )
+    label(f"ACTION: {current}", 12, 139, color, 0.49)
+    label(f"EVENTS: {nav.events}", 12, 164)
 
-    def write(message, x, y, color=(240, 240, 240), size=0.45):
-        cv2.putText(
-            panel,
-            message,
-            (x, y),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            size,
-            color,
-            1,
-            cv2.LINE_AA,
-        )
+    for i, name in enumerate(NAMES):
+        y = 192 + 19 * i
+        score = float(scores[i]) if scores is not None else 0.0
+        label(name + (" (off)" if i == 4 else ""), 12, y,
+              (140, 140, 140) if i == 4 else (235, 235, 235), 0.34)
+        cv2.rectangle(panel, (150, y - 9), (320, y + 2), (60, 60, 60), -1)
+        cv2.rectangle(panel, (150, y - 9),
+                      (150 + int(170 * score), y + 2),
+                      (110, 110, 110) if i == 4 else color, -1)
+        label(f"{score:.0%}", 332, y, size=0.35)
 
-    write(
-        "GESTURE NAV - SIMPLE",
-        14, 27,
-        (120, 230, 120),
-        0.60,
-    )
-
-    write(
-        f"INPUT: {count} x {MODEL_FRAMES // count}",
-        14, 53,
-    )
-
-    write(
-        f"TRACKED MODEL FRAMES: {tracked}/120",
-        14, 78,
-    )
-
-    write(
-        f"STATUS: {status[:32]}",
-        14, 105,
-        (100, 180, 255),
-        0.39,
-    )
-
-    active_event = (
-        event
-        if now < event_until
-        else 0
-    )
-
-    write(
-        "LAST EVENT:",
-        14, 137,
-        (165, 165, 165),
-    )
-
-    write(
-        CLASSES[active_event],
-        14, 168,
-        (
-            (120, 230, 120)
-            if active_event
-            else (230, 230, 230)
-        ),
-        0.70,
-    )
-
-    for cls, name in enumerate(CLASSES):
-        y = 197 + cls * 19
-
-        score = (
-            float(smooth[cls])
-            if smooth is not None
-            else 0.0
-        )
-
-        write(
-            name,
-            14, y,
-            (225, 225, 225),
-            0.36,
-        )
-
-        cv2.rectangle(
-            panel,
-            (146, y - 9),
-            (319, y + 2),
-            (65, 65, 65),
-            -1,
-        )
-
-        cv2.rectangle(
-            panel,
-            (146, y - 9),
-            (146 + int(173 * score), y + 2),
-            (120, 220, 110),
-            -1,
-        )
-
-        write(
-            f"{score:.0%}",
-            331, y,
-            (225, 225, 225),
-            0.36,
-        )
-
-    write(
-        "W: frame mode   Q: quit",
-        14, h - 12,
-        (165, 165, 165),
-        0.38,
-    )
-
-    return cv2.hconcat([
-        frame,
-        panel,
-    ])
+    label("D: default   SPACE: pause/resume", 12, h - 31, size=0.36)
+    label("W: frame mode   Q: quit", 12, h - 12, size=0.36)
+    return cv2.hconcat((frame, panel))
 
 
 # ============================================================
@@ -480,300 +279,117 @@ def draw_display(
 
 def main():
     torch.set_num_threads(2)
-
     model = load_model()
+    camera = cv2.VideoCapture(0)
 
-    cap = cv2.VideoCapture(0)
+    if not camera.isOpened():
+        raise RuntimeError("Cannot open webcam")
 
-    if not cap.isOpened():
-        raise RuntimeError(
-            "Could not open camera."
-        )
-
-    cap.set(
-        cv2.CAP_PROP_FRAME_WIDTH, 480
-    )
-    cap.set(
-        cv2.CAP_PROP_FRAME_HEIGHT, 360
-    )
+    camera.set(cv2.CAP_PROP_FRAME_WIDTH, 480)
+    camera.set(cv2.CAP_PROP_FRAME_HEIGHT, 360)
 
     options = mp.tasks.vision.HandLandmarkerOptions(
-        base_options=mp.tasks.BaseOptions(
-            model_asset_path=str(HAND_MODEL)
-        ),
-        running_mode=(
-            mp.tasks.vision.RunningMode.VIDEO
-        ),
+        base_options=mp.tasks.BaseOptions(model_asset_path=str(HAND_MODEL)),
+        running_mode=mp.tasks.vision.RunningMode.VIDEO,
         num_hands=1,
     )
+    tracker = mp.tasks.vision.HandLandmarker.create_from_options(options)
 
-    landmarker = (
-        mp.tasks.vision.HandLandmarker.create_from_options(
-            options
-        )
-    )
+    buffer = deque(maxlen=FRAMES)
+    nav = Navigation()
+    observed = FRAME_OPTIONS[0]
+    smooth = None
+    last_prediction = float("-inf")
+    mp_timestamp = -1
+    minimum = int(np.ceil(FRAMES * MIN_TRACKED))
 
-    history = deque(
-        maxlen=MODEL_FRAMES
-    )
-
-    count = OBSERVED_FRAMES
-
-    smoothed = None
-
-    last_prediction_time = float("-inf")
-    last_event_time = float("-inf")
-
-    last_event = 0
-    event_until = 0.0
-
-    previous_mp_timestamp = -1
-    status = "STARTING"
-
-    print("\nGESTURE NAV")
-    print("---------------")
-    print("No voting")
-    print("No motion gating")
-    print("Confidence + margin filtering")
-    print("Accepted gesture -> 120 no-hand frames")
-    print("Predictions every 0.30 seconds")
-    print("W: change frame mode")
-    print("Q: quit\n")
+    print("D=DEFAULT | SPACE=PAUSE | W=FRAMES | Q=QUIT")
 
     try:
         while True:
-            ok, frame = cap.read()
-
+            ok, frame = camera.read()
             if not ok:
+                time.sleep(0.01)
                 continue
 
             now = time.monotonic()
-
-            # ----------------------------------------
-            # Hand landmarks
-            # ----------------------------------------
-
-            rgb = cv2.cvtColor(
-                frame,
-                cv2.COLOR_BGR2RGB,
-            )
-
-            mp_image = mp.Image(
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            image = mp.Image(
                 image_format=mp.ImageFormat.SRGB,
                 data=np.ascontiguousarray(rgb),
             )
 
-            mp_timestamp = max(
-                int(now * 1000),
-                previous_mp_timestamp + 1,
-            )
-
-            previous_mp_timestamp = mp_timestamp
-
-            result = landmarker.detect_for_video(
-                mp_image,
-                mp_timestamp,
-            )
+            mp_timestamp = max(mp_timestamp + 1, int(now * 1000))
+            result = tracker.detect_for_video(image, mp_timestamp)
 
             landmarks = None
-
-            features = np.zeros(
-                63,
-                dtype=np.float32,
-            )
+            features = np.zeros(63, dtype=np.float32)
 
             if result.hand_landmarks:
-                landmarks = np.asarray(
-                    [
-                        (p.x, p.y, p.z)
-                        for p in result.hand_landmarks[0]
-                    ],
-                    dtype=np.float32,
-                )
-
+                landmarks = np.array([
+                    (p.x, p.y, p.z) for p in result.hand_landmarks[0]
+                ], dtype=np.float32)
                 features = landmarks.reshape(63)
 
-            detected = (
-                landmarks is not None
-            )
+            detected = landmarks is not None
+            add_frame(buffer, features, detected, observed)
+            tracked = sum(flag for _, flag in buffer)
+            nav.observe(detected, now)
 
-            # ----------------------------------------
-            # Normal rolling buffer update
-            # ----------------------------------------
-
-            add_frame(
-                history,
-                features,
-                detected,
-                count,
-            )
-
-            tracked = sum(
-                detected_flag
-                for _, detected_flag in history
-            )
-
-            # ----------------------------------------
-            # Prediction
-            # ----------------------------------------
-
-            can_predict = (
-                len(history) == MODEL_FRAMES
+            ready = (
+                nav.mode != "PAUSED"
+                and len(buffer) == FRAMES
                 and detected
-                and tracked >= int(
-                    np.ceil(
-                        MODEL_FRAMES
-                        * MIN_TRACKED_FRACTION
-                    )
-                )
-                and now - last_prediction_time
-                >= PREDICT_EVERY
+                and tracked >= minimum
+                and now - last_prediction >= PREDICT_EVERY
             )
 
-            if can_predict:
-                last_prediction_time = now
-
-                raw = predict(
-                    model,
-                    history,
+            if ready:
+                last_prediction = now
+                raw = infer(model, buffer)
+                smooth = raw if smooth is None else (
+                    EMA_WEIGHT * raw + (1 - EMA_WEIGHT) * smooth
                 )
 
-                if smoothed is None:
-                    smoothed = raw.copy()
-                else:
-                    smoothed = (
-                        PREDICTION_EMA * raw
-                        + (1 - PREDICTION_EMA)
-                        * smoothed
-                    )
+                event = nav.predict(smooth, now)
 
-                (
-                    gesture,
-                    confidence,
-                    margin,
-                    reason,
-                ) = evaluate_gesture(smoothed)
+                if event is not None:
+                    clear_to_no_hand(buffer)
+                    smooth = None
+                    tracked = 0
 
-                status = reason
-
-                # ------------------------------------
-                # ACCEPTED GESTURE
-                # ------------------------------------
-
-                if gesture is not None:
-                    if (
-                        now - last_event_time
-                        >= COOLDOWN_SECONDS
-                    ):
-                        last_event = gesture
-                        last_event_time = now
-
-                        event_until = (
-                            now + EVENT_DISPLAY_SECONDS
-                        )
-
-                        status = (
-                            f"EVENT: {CLASSES[gesture]}"
-                        )
-
-                        print(
-                            f"EVENT: {CLASSES[gesture]}"
-                            f" | confidence={confidence:.1%}"
-                            f" | margin={margin:.1%}"
-                        )
-
-                        # ============================
-                        # IMMEDIATE EMPTY BUFFER RESET
-                        # ============================
-
-                        erase_buffer_to_no_hand(
-                            history
-                        )
-
-                        # Old scores must not influence
-                        # the newly emptied buffer.
-                        smoothed = None
-
-                        tracked = 0
-
-                        print(
-                            "BUFFER RESET:"
-                            " 120 no-hand frames"
-                        )
-
-                    else:
-                        status = "COOLDOWN"
-
-            elif len(history) < MODEL_FRAMES:
-                status = (
-                    f"WARMUP {len(history)}/120"
-                )
-
-            elif not detected:
-                status = "NO HAND"
-
-            elif tracked < int(
-                np.ceil(
-                    MODEL_FRAMES
-                    * MIN_TRACKED_FRACTION
-                )
-            ):
-                status = (
-                    f"REFILLING {tracked}/120"
-                )
-
-            # ----------------------------------------
-            # Display
-            # ----------------------------------------
-
-            display = draw_display(
-                frame=frame,
-                landmarks=landmarks,
-                smooth=smoothed,
-                status=status,
-                event=last_event,
-                event_until=event_until,
-                count=count,
-                tracked=tracked,
-                now=now,
+            screen = display(
+                frame, landmarks, smooth, nav, observed, tracked, now
             )
-
-            cv2.imshow(
-                "Gesture Navigation",
-                display,
-            )
+            cv2.imshow("Gesture Navigation", screen)
 
             key = cv2.waitKey(1) & 0xFF
 
             if key == ord("q"):
                 break
 
+            if key in (ord("d"), ord(" ")):
+                mode = (
+                    "DEFAULT" if key == ord("d")
+                    else "DEFAULT" if nav.mode == "PAUSED"
+                    else "PAUSED"
+                )
+                nav.set_mode(mode)
+                clear_to_no_hand(buffer)
+                smooth = None
+                last_prediction = now
+
             if key == ord("w"):
-                index = FRAME_OPTIONS.index(
-                    count
-                )
-
-                count = FRAME_OPTIONS[
-                    (index + 1) % len(FRAME_OPTIONS)
-                ]
-
-                history.clear()
-                smoothed = None
-
-                last_prediction_time = (
-                    float("-inf")
-                )
-
-                status = "MODE CHANGED"
-
-                print(
-                    f"FRAME MODE: {count}"
-                    f" x {MODEL_FRAMES // count}"
-                )
+                i = FRAME_OPTIONS.index(observed)
+                observed = FRAME_OPTIONS[(i + 1) % len(FRAME_OPTIONS)]
+                buffer.clear()
+                smooth = None
+                last_prediction = float("-inf")
+                print(f"FRAME MODE: {observed} x {FRAMES // observed}")
 
     finally:
-        cap.release()
-        landmarker.close()
+        camera.release()
+        tracker.close()
         cv2.destroyAllWindows()
 
 
