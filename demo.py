@@ -17,7 +17,7 @@ import torch.nn.functional as F
 
 ROOT = Path(__file__).resolve().parent
 
-WEIGHTS = ROOT / "weights/gesture_cnn_120f_7class.pt"
+WEIGHTS = ROOT / "weights/gesture_cnn_120f_7class (2).pt"
 HAND_MODEL = ROOT / "weights/hand_landmarker.task"
 
 CLASSES = [
@@ -37,7 +37,7 @@ MODEL_FRAMES = 120
 FRAME_OPTIONS = (30, 40, 20, 120)
 OBSERVED_FRAMES = 30
 
-PREDICT_EVERY = 0.05
+PREDICT_EVERY = 0.1
 PREDICTION_EMA = 0.80
 
 COOLDOWN_SECONDS = 0.65
@@ -233,47 +233,52 @@ def predict(model, buffer):
 
 def evaluate_gesture(probabilities):
     """
+    Evaluate gesture confidence and margin.
+
+    Grab (class 4) is completely ignored:
+        - Never triggers an event
+        - Never resets the buffer
+        - Is not reassigned to another gesture
+
     Returns:
         gesture_class or None,
         confidence,
         margin,
         rejection_reason
-
-    No Gesture participates in deciding the winner.
-
-    Margin is calculated against the second-highest
-    gesture class, excluding No Gesture, matching the
-    confidence-gating logic used previously.
     """
 
-    winner = int(
-        np.argmax(probabilities)
-    )
+    # Highest-probability class across all 7 classes.
+    winner = int(np.argmax(probabilities))
 
+    # Ignore No Gesture.
     if winner == 0:
         return None, 0.0, 0.0, "NO GESTURE"
 
-    confidence = float(
-        probabilities[winner]
-    )
+    # Ignore Grab entirely.
+    if winner == 4:
+        return (
+            None,
+            float(probabilities[4]),
+            0.0,
+            "GRAB IGNORED",
+        )
 
+    confidence = float(probabilities[winner])
+
+    # Find the strongest competing actionable gesture.
+    # Grab and No Gesture are excluded from margin.
     runner = max(
         (
             cls
             for cls in range(1, 7)
-            if cls != winner
+            if cls not in (winner, 4)
         ),
-        key=lambda cls: probabilities[cls],
+        key=lambda cls: float(probabilities[cls]),
     )
 
-    margin = (
-        confidence
-        - float(probabilities[runner])
-    )
+    margin = confidence - float(probabilities[runner])
 
-    min_conf, min_margin = (
-        ACTION_THRESHOLDS[winner]
-    )
+    min_conf, min_margin = ACTION_THRESHOLDS[winner]
 
     if confidence < min_conf:
         return (
