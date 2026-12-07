@@ -35,7 +35,7 @@ MODEL_FRAMES = 120
 # Actual camera frames used in a 120-frame window.
 # Press W to cycle through these modes.
 FRAME_OPTIONS = (30, 40, 20, 120)
-OBSERVED_FRAMES = 30
+OBSERVED_FRAMES = 120
 
 PREDICT_EVERY = 0.1
 PREDICTION_EMA = 0.80
