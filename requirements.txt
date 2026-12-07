@@ -2,3 +2,5 @@ torch
 numpy
 mediapipe
 opencv-contrib-python
+Flask>=3.1,<4
+PyAutoGUI==0.9.54

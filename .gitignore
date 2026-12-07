@@ -29,3 +29,8 @@ data/gesture_training_data_10/
 
 # macOS
 .DS_Store
+.api-token
+.server.lock
+.token-*
+.config-*
+mapping_config.json
