@@ -9,3 +9,23 @@ weights/
 .env
 
 wandb/
+
+# Python environment
+.venv/
+venv/
+__pycache__/
+*.pyc
+.env
+
+# Training datasets
+*.npy
+*.npz
+*.zip
+data/gesture_training_data/
+data/gesture_training_data_10/
+
+# Notebook temporary files
+.ipynb_checkpoints/
+
+# macOS
+.DS_Store

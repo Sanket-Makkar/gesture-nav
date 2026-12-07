@@ -14,7 +14,7 @@ CLASSES = [
     "Swipe Right",
     "Zoom In",
     "Grab",
-    "Open Twice"
+    "Open Twice" 
 ]
 
 
