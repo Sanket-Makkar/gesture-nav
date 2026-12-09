@@ -268,8 +268,8 @@ def display(frame, landmarks, scores, nav, observed, tracked, now):
                       (110, 110, 110) if i == 4 else color, -1)
         label(f"{score:.0%}", 332, y, size=0.35)
 
-    label("D: default   SPACE: pause/resume", 12, h - 31, size=0.36)
-    label("W: frame mode   Q: quit", 12, h - 12, size=0.36)
+    label("f9: default   f10: pause/resume", 12, h - 31, size=0.36)
+    label("f8: frame mode   -: quit", 12, h - 12, size=0.36)
     return cv2.hconcat((frame, panel))
 
 
