@@ -1,6 +1,7 @@
 import string
 import sys
 import time
+from threading import Condition, RLock, Thread
 
 class ValidationError(ValueError):
 
@@ -27,6 +28,22 @@ def normalize_key(value, field):
         raise ValidationError(f'Unsupported key: {value!r}.', field)
     return key
 
+def parse_key_press(value, field='action.value'):
+    if not isinstance(value, str):
+        raise ValidationError('Enter a key, optionally followed by a duration, e.g. up + 3000.', field)
+    parts = value.split('+')
+    if len(parts) == 1:
+        return normalize_key(parts[0], field), None
+    if len(parts) != 2:
+        raise ValidationError('Use a key followed by milliseconds, e.g. up + 3000.', field)
+    key = normalize_key(parts[0], field)
+    duration = parts[1].strip()
+    digits = duration.lstrip('0')
+    if (not duration.isascii() or not duration.isdigit() or len(digits) > 5
+            or not 1 <= int(digits or '0') <= 30000):
+        raise ValidationError('Hold duration must be a whole number from 1 to 30000 ms.', field)
+    return key, int(digits)
+
 def validate_action(action, field='action'):
     if not isinstance(action, dict) or set(action) != {'type', 'value'}:
         raise ValidationError('An action needs a type and value.', field)
@@ -35,7 +52,8 @@ def validate_action(action, field='action'):
     if not isinstance(kind, str) or kind not in ACTION_TYPES:
         raise ValidationError('Choose a supported action.', f'{field}.type')
     if kind == 'key':
-        value = normalize_key(value, value_field)
+        key, duration = parse_key_press(value, value_field)
+        value = key if duration is None else f'{key} + {duration}'
     elif kind == 'hotkey':
         if not isinstance(value, list) or not 2 <= len(value) <= 5:
             raise ValidationError('Use a shortcut such as command+shift+s.', value_field)
@@ -52,7 +70,10 @@ def validate_action(action, field='action'):
 def describe_action(action):
     kind, value = (action['type'], action['value'])
     labels = {'key': 'Key press', 'hotkey': 'Shortcut', 'click': 'Click', 'double_click': 'Double click', 'scroll': 'Scroll', 'hscroll': 'Scroll'}
-    if kind == 'hotkey':
+    if kind == 'key':
+        key, duration = parse_key_press(value)
+        value = key.title() if duration is None else f'{key.title()} ({duration} ms)'
+    elif kind == 'hotkey':
         value = ' + '.join((key.title() for key in value))
     elif kind == 'scroll':
         value = f"{('Up' if value > 0 else 'Down')} {abs(value)}"
@@ -64,8 +85,13 @@ def describe_action(action):
 
 class ActionController:
 
-    def __init__(self, backend=None):
+    def __init__(self, backend=None, *, clock=time.monotonic):
         self._backend = backend
+        self._clock = clock
+        self._condition = Condition(RLock())
+        self._held = {}
+        self._worker = None
+        self.on_error = None
 
     def _get_backend(self):
         if self._backend is None:
@@ -87,25 +113,141 @@ class ActionController:
 
     def execute(self, action):
         action = validate_action(action)
-        backend = self._get_backend()
-        kind, value = (action['type'], action['value'])
+        with self._condition:
+            backend = self._get_backend()
+            kind, value = action['type'], action['value']
+            try:
+                if kind == 'key':
+                    key, duration = parse_key_press(value)
+                    if duration is not None:
+                        self._start_hold(backend, key, duration)
+                    elif key in self._held:
+                        backend.keyDown(key, _pause=False)
+                    else:
+                        backend.press(key)
+                elif kind == 'hotkey':
+                    if self._held.keys() & set(value):
+                        self._hotkey_with_held_keys(backend, value)
+                    else:
+                        backend.hotkey(*value, interval=0.05)
+                elif kind == 'click':
+                    backend.click(button=value)
+                elif kind == 'double_click':
+                    backend.doubleClick(button=value, interval=0.12)
+                elif kind == 'hscroll':
+                    self._horizontal_scroll(backend, value)
+                else:
+                    backend.scroll(value)
+            except backend.FailSafeException as exc:
+                try:
+                    self._release_all_locked()
+                except Exception:
+                    pass
+                raise FailSafeTriggered('Fail-safe triggered. Controller disabled.') from exc
+            except Exception as exc:
+                raise ActionError('Action failed. Check macOS Accessibility permission.') from exc
+
+    def _start_hold(self, backend, key, duration_ms):
+        deadline = self._clock() + duration_ms / 1000
+        if key in self._held:
+            backend.failSafeCheck()
+            self._held[key] = max(self._held[key], deadline)
+        else:
+            self._held[key] = deadline
+            try:
+                backend.keyDown(key, _pause=False)
+            except BaseException:
+                self._release_key_locked(key)
+                raise
+        if self._worker is None:
+            try:
+                self._worker = Thread(target=self._release_loop, daemon=True)
+                self._worker.start()
+            except BaseException:
+                self._worker = None
+                self._release_all_locked()
+                raise
+        self._condition.notify_all()
+
+    def _release_key_locked(self, key):
+        backend = self._backend
+        failsafe = backend.FAILSAFE
         try:
-            if kind == 'key':
-                backend.press(value)
-            elif kind == 'hotkey':
-                backend.hotkey(*value, interval=0.05)
-            elif kind == 'click':
-                backend.click(button=value)
-            elif kind == 'double_click':
-                backend.doubleClick(button=value, interval=0.12)
-            elif kind == 'hscroll':
-                self._horizontal_scroll(backend, value)
-            else:
-                backend.scroll(value)
-        except backend.FailSafeException as exc:
-            raise FailSafeTriggered('Fail-safe triggered. Controller disabled.') from exc
-        except Exception as exc:
-            raise ActionError('Action failed. Check macOS Accessibility permission.') from exc
+            # The corner fail-safe must never prevent releasing a key.
+            backend.FAILSAFE = False
+            backend.keyUp(key, _pause=False)
+        finally:
+            backend.FAILSAFE = failsafe
+            self._held.pop(key, None)
+
+    def _release_all_locked(self):
+        error = None
+        for key in list(self._held):
+            try:
+                self._release_key_locked(key)
+            except Exception as exc:
+                error = error or exc
+        self._condition.notify_all()
+        if error is not None:
+            raise error
+
+    def release_all(self):
+        error = None
+        with self._condition:
+            try:
+                self._release_all_locked()
+            except Exception:
+                error = ActionError('Could not release a held key. Controller disabled.')
+        if error is not None and self.on_error is not None:
+            self.on_error(error)
+
+    def _release_loop(self):
+        error = None
+        while True:
+            with self._condition:
+                if not self._held:
+                    self._worker = None
+                    return
+                try:
+                    self._backend.failSafeCheck()
+                    now = self._clock()
+                    for key, deadline in list(self._held.items()):
+                        if deadline <= now:
+                            self._release_key_locked(key)
+                except self._backend.FailSafeException:
+                    error = FailSafeTriggered('Fail-safe triggered. Controller disabled.')
+                except Exception:
+                    error = ActionError('Key hold failed. Controller disabled.')
+                if error is not None:
+                    try:
+                        self._release_all_locked()
+                    except Exception:
+                        pass
+                    self._worker = None
+                    break
+                if self._held:
+                    wait = max(0, min(self._held.values()) - self._clock())
+                    self._condition.wait(timeout=min(wait, 0.05))
+        # The handler takes its configuration lock, so notify outside this lock.
+        if self.on_error is not None:
+            self.on_error(error)
+
+    def _hotkey_with_held_keys(self, backend, keys):
+        pressed = []
+        try:
+            for key in keys:
+                backend.keyDown(key, _pause=False)
+                pressed.append(key)
+                time.sleep(0.05)
+        finally:
+            for key in reversed(pressed):
+                if key not in self._held:
+                    failsafe = backend.FAILSAFE
+                    try:
+                        backend.FAILSAFE = False
+                        backend.keyUp(key, _pause=False)
+                    finally:
+                        backend.FAILSAFE = failsafe
 
     @staticmethod
     def _horizontal_scroll(backend, amount):
@@ -145,11 +287,14 @@ def validate_config(data):
     if not isinstance(data, dict):
         raise ValidationError('Configuration must be a JSON object.')
     required = {'enabled', 'mappings'}
-    legacy = {'cooldown_ms', 'rearm_policy', 'neutral_signal'}
+    legacy = {'cooldown_ms', 'rearm_policy', 'neutral_signal', 'active_profile'}
     if not required <= data.keys() or data.keys() - required - legacy:
         raise ValidationError('Configuration has missing or unsupported fields.')
     if type(data['enabled']) is not bool:
         raise ValidationError('Enabled must be true or false.', 'enabled')
+    active = data.get('active_profile', 1)
+    if type(active) is not int or not 1 <= active <= 3:
+        raise ValidationError('Choose Profile 1, 2, or 3.', 'active_profile')
     mappings = data['mappings']
     if not isinstance(mappings, list) or len(mappings) > 100:
         raise ValidationError('Use no more than 100 mappings.', 'mappings')
@@ -166,7 +311,7 @@ def validate_config(data):
         seen.add(signal)
         clean.append({'signal': signal, 'action': validate_action(mapping['action'], f'{field}.action'),
                       'enabled': mapping['enabled']})
-    return {'enabled': data['enabled'], 'mappings': clean}
+    return {'enabled': data['enabled'], 'active_profile': active, 'mappings': clean}
 
 class MappingManager:
 
@@ -181,17 +326,40 @@ class MappingManager:
                 raise ValueError(f'Cannot read {self.path}. Fix the file before starting.') from exc
         else:
             data = deepcopy(DEFAULT_CONFIG)
-        self._config = validate_config(data)
-        self._config['enabled'] = False
+        if isinstance(data, dict) and 'profiles' in data:
+            if set(data) != {'enabled', 'active_profile', 'profiles'}:
+                raise ValueError('Saved profile configuration has unsupported fields.')
+            profiles = data['profiles']
+            if not isinstance(profiles, list) or len(profiles) != 3:
+                raise ValueError('Saved configuration must contain exactly three profiles.')
+            self._profiles = []
+            for profile in profiles:
+                if not isinstance(profile, dict) or set(profile) != {'mappings'}:
+                    raise ValueError('Each saved profile must contain mappings.')
+                clean = validate_config({'enabled': data['enabled'], 'active_profile': data['active_profile'],
+                                         'mappings': profile['mappings']})
+                self._profiles.append(clean['mappings'])
+            active = data['active_profile']
+        else:
+            clean = validate_config(data)
+            active = clean['active_profile']
+            self._profiles = [deepcopy(clean['mappings']) for _ in range(3)]
+        self._config = {'enabled': False, 'active_profile': active,
+                        'mappings': deepcopy(self._profiles[active - 1])}
         self._write(self._config)
 
     def _write(self, config):
+        profiles = deepcopy(self._profiles)
+        profiles[config['active_profile'] - 1] = deepcopy(config['mappings'])
+        saved = {'enabled': config['enabled'], 'active_profile': config['active_profile'],
+                 'profiles': [{'mappings': mappings} for mappings in profiles]}
         self.path.parent.mkdir(parents=True, exist_ok=True)
         name = None
         try:
-            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=self.path.parent, prefix='.config-', suffix='.tmp', delete=False) as handle:
+            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=self.path.parent,
+                                             prefix='.config-', suffix='.tmp', delete=False) as handle:
                 name = handle.name
-                json.dump(config, handle, indent=2, ensure_ascii=False)
+                json.dump(saved, handle, indent=2, ensure_ascii=False)
                 handle.write('\n')
                 handle.flush()
                 os.fsync(handle.fileno())
@@ -205,8 +373,26 @@ class MappingManager:
             return deepcopy(self._config)
 
     def update(self, config):
-        clean = validate_config(config)
         with self.lock:
+            clean = validate_config(config)
+            if 'active_profile' not in config:
+                clean['active_profile'] = self._config['active_profile']
+            if clean['active_profile'] != self._config['active_profile']:
+                raise ValidationError('Switch profiles before editing their mappings.', 'active_profile')
+            self._write(clean)
+            self._profiles[clean['active_profile'] - 1] = deepcopy(clean['mappings'])
+            self._config = clean
+            self.revision += 1
+            return deepcopy(clean)
+
+    def switch_profile(self, profile):
+        if type(profile) is not int or not 1 <= profile <= 3:
+            raise ValidationError('Choose Profile 1, 2, or 3.', 'profile')
+        with self.lock:
+            if profile == self._config['active_profile']:
+                return self.snapshot()
+            clean = {'enabled': self._config['enabled'], 'active_profile': profile,
+                     'mappings': deepcopy(self._profiles[profile - 1])}
             self._write(clean)
             self._config = clean
             self.revision += 1
@@ -238,6 +424,22 @@ class GestureHandler:
         self._pending_test = None
         self._test_timer = None
         self._test_result = None
+        if isinstance(controller, ActionController):
+            controller.on_error = self._background_error
+
+    def stop_actions(self):
+        if isinstance(self.controller, ActionController):
+            self.controller.release_all()
+
+    def _background_error(self, error):
+        with self.manager.lock:
+            self.manager.emergency_disable()
+            self.stop_actions()
+            self._record({'gesture': 'Key hold', 'execute': True, 'matched': False,
+                          'mapping': None, 'action': None, 'executed': False,
+                          'controller_enabled': False,
+                          'status': 'failsafe' if isinstance(error, FailSafeTriggered) else 'error',
+                          'message': str(error)})
 
     def handle_gesture(self, gesture: str, execute: bool=True):
         gesture = validate_signal(gesture)
@@ -264,6 +466,7 @@ class GestureHandler:
                     result.update(status='executed', executed=True, message='Executed.')
                 except FailSafeTriggered as exc:
                     self.manager.emergency_disable()
+                    self.stop_actions()
                     result.update(status='failsafe', message=str(exc), controller_enabled=False)
                 except ActionError as exc:
                     result.update(status='error', message=str(exc))
@@ -453,6 +656,9 @@ PAGE_HTML = r'''
         <h2 id="mappings-title">Mappings</h2>
         <span id="save-status" role="status">Loading...</span>
       </div>
+      <div class="controls">
+        <label>Profile <select id="profile-select" disabled><option value="1">Profile 1</option><option value="2">Profile 2</option><option value="3">Profile 3</option></select></label>
+      </div>
       <div class="table-scroll">
         <table class="mapping-table">
           <thead>
@@ -569,6 +775,7 @@ let committed = null, draft = null, etag = null, writeChain = Promise.resolve();
 let saveTimer = null, editVersion = 0, lastEventId = -1, conflicted = false;
 let pendingTest = null, countdownTimer = null, lastTestResultId = 0, testBusy = false;
 let cameraBusy = false;
+let profileBusy = false;
 let cameraRequestError = "";
 
 function renderCamera(state) {
@@ -784,7 +991,8 @@ function renderRows() {
         parameter.title = mapping.action.type === "hscroll" ? "Positive: right. Negative: left." : "Positive: up. Negative: down.";
       } else {
         parameter.type = "text"; parameter.autocomplete = "off"; parameter.maxLength = 80;
-        parameter.placeholder = mapping.action.type === "hotkey" ? "command+c" : "left";
+        parameter.placeholder = mapping.action.type === "hotkey" ? "command+c" : "up + 3000";
+        if (mapping.action.type === "key") parameter.title = "Optional hold duration in milliseconds, e.g. up + 3000.";
         if (mapping.action.type === "key") parameter.setAttribute("list", "key-options");
       }
       parameter.value = Array.isArray(mapping.action.value) ? mapping.action.value.join("+") : mapping.action.value;
@@ -839,7 +1047,7 @@ function setPendingTest(pending) {
   pendingTest = pending;
   $("test-button").type = pending ? "button" : "submit";
   $("test-button").replaceChildren(document.createTextNode(pending ? "Cancel" : "Launch"));
-  $("test-button").disabled = testBusy;
+  $("test-button").disabled = testBusy || profileBusy;
   $("test-gesture").disabled = $("test-delay").disabled = !!pending;
   document.querySelectorAll('input[name="test-mode"]').forEach((input) => {input.disabled = !!pending;});
   if (pending && changed) {
@@ -924,6 +1132,7 @@ async function refreshActivity() {
 }
 
 function renderConfig() {
+  $("profile-select").value = String(draft.active_profile || 1);
   setEnabled(committed.enabled);
   renderRows();
 }
@@ -931,6 +1140,44 @@ function renderConfig() {
 $("add-mapping").addEventListener("click", () => {
   draft.mappings.push({signal: "", action: {type: "key", value: "left"}, enabled: true});
   renderRows(); changed(); $("mapping-rows").lastElementChild.querySelector("input").focus();
+});
+
+$("profile-select").addEventListener("change", async () => {
+  const profile = Number($("profile-select").value);
+  const previous = committed.active_profile || 1;
+  if (profile === previous) return;
+  if (profileBusy || testBusy || $("global-toggle").disabled) {
+    $("profile-select").value = String(previous);
+    return;
+  }
+  profileBusy = true;
+  $("profile-select").disabled = $("global-toggle").disabled = $("test-button").disabled = true;
+  $("add-mapping").disabled = true;
+  $("mapping-rows").querySelectorAll("input, select, button").forEach((control) => {control.disabled = true;});
+  try {
+    await saveDraft();
+    await queueWrite(async () => {
+      const response = await api("/api/profile", {method: "POST", headers: {"If-Match": etag},
+        body: JSON.stringify({profile})});
+      committed = response.data;
+      etag = response.etag;
+      draft = structuredClone(committed);
+      renderConfig();
+      $("test-result").hidden = true;
+      configError(null);
+      saveState("Saved");
+    });
+    await refreshActivity();
+  } catch (error) {
+    $("profile-select").value = String(committed.active_profile || previous);
+    configError(error);
+  } finally {
+    profileBusy = false;
+    $("profile-select").disabled = $("global-toggle").disabled = false;
+    $("test-button").disabled = testBusy || profileBusy;
+    $("mapping-rows").querySelectorAll("input, select, button").forEach((control) => {control.disabled = false;});
+    updateSignals();
+  }
 });
 
 $("global-toggle").addEventListener("change", async () => {
@@ -952,7 +1199,7 @@ $("global-toggle").addEventListener("change", async () => {
 $("test-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const gesture = $("test-gesture").value.trim();
-  if (!gesture || pendingTest || testBusy) return;
+  if (!gesture || pendingTest || testBusy || profileBusy) return;
   const delayMs = Math.round(Number($("test-delay").value) * 1000);
   const execute = document.querySelector('input[name="test-mode"]:checked').value === "execute";
   testBusy = true;
@@ -971,7 +1218,7 @@ $("test-form").addEventListener("submit", async (event) => {
 });
 
 $("test-button").addEventListener("click", async (event) => {
-  if (!pendingTest || testBusy) return;
+  if (!pendingTest || testBusy || profileBusy) return;
   event.preventDefault();
   testBusy = true; $("test-button").disabled = true;
   try {
@@ -994,7 +1241,7 @@ async function start() {
     const response = await api("/api/config");
     committed = response.data; draft = structuredClone(committed); etag = response.etag;
     renderConfig(); saveState("Saved");
-    for (const id of ["global-toggle", "add-mapping", "test-button"]) $(id).disabled = false;
+    for (const id of ["global-toggle", "add-mapping", "test-button", "profile-select"]) $(id).disabled = false;
     await refreshActivity();
     const poll = async () => {await refreshActivity(); setTimeout(poll, 1000);};
     setTimeout(poll, 1000);
@@ -1091,7 +1338,25 @@ def create_app(config_path=None, controller=None, token=None, port=5050):
             updated = manager.update(data)
             if not updated['enabled']:
                 handler.cancel_test()
+                handler.stop_actions()
             return config_response(updated)
+
+    @app.post('/api/profile')
+    def switch_profile():
+        data = request.get_json()
+        if not isinstance(data, dict) or set(data) != {'profile'}:
+            raise ValidationError('Send the profile number, e.g. {"profile": 2}.')
+        with manager.lock:
+            if not request.headers.get('If-Match'):
+                return jsonify(error='Read /api/config first and send its ETag as If-Match.'), 428
+            if not request.if_match.contains(str(manager.revision)):
+                return jsonify(error='Configuration changed elsewhere. Reload to continue.'), 409
+            previous = manager.snapshot()['active_profile']
+            updated = manager.switch_profile(data['profile'])
+            if updated['active_profile'] != previous:
+                handler.cancel_test()
+                handler.stop_actions()
+            return config_response(manager.snapshot())
 
     def gesture_request(test=False):
         data = request.get_json()
@@ -1133,7 +1398,9 @@ def create_app(config_path=None, controller=None, token=None, port=5050):
 
     @app.delete('/api/camera')
     def stop_camera():
-        return jsonify(camera.stop())
+        state = camera.stop()
+        handler.stop_actions()
+        return jsonify(state)
     return app
 
 def write_token(path, token):
@@ -1176,6 +1443,7 @@ def main():
         finally:
             app.extensions['camera_controller'].stop()
             app.extensions['gesture_handler'].cancel_test()
+            app.extensions['gesture_handler'].stop_actions()
             app.extensions['mapping_manager'].emergency_disable()
             server.server_close()
             token_path.unlink(missing_ok=True)

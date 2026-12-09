@@ -16,7 +16,7 @@ from torch.nn import functional as F
 # ============================================================
 
 ROOT = Path(__file__).resolve().parent
-WEIGHTS = ROOT / "weights/gesture_cnn_120f_7class (2).pt"
+WEIGHTS = ROOT / "weights/gesture_cnn_120f_7class.pt"
 HAND_MODEL = ROOT / "weights/hand_landmarker.task"
 
 NAMES = [
@@ -26,18 +26,18 @@ NAMES = [
 
 FRAMES = 120
 FRAME_OPTIONS = (30, 40, 20, 120)
-PREDICT_EVERY = 0.15
+PREDICT_EVERY = 0.5
 EMA_WEIGHT = 0.80
 MIN_TRACKED = 0.10
 
-COOLDOWN = 1.0
-RELEASE_TIME = 0.25
+COOLDOWN = 0.01
+RELEASE_TIME = 0.1
 NEUTRAL_COUNT = 2
 
 # Confidence, margin. Grab (4) is intentionally absent.
 THRESHOLDS = {
     1: (0.60, 0.04),
-    2: (0.60, 0.04),
+    2: (0.50, 0.04),
     3: (0.45, 0.12),
     5: (0.45, 0.18),
     6: (0.53, 0.22),
