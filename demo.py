@@ -1,5 +1,10 @@
 
 import time
+import json
+import os
+import sys
+from queue import Empty, Queue
+from threading import Event, Thread
 from collections import deque
 from pathlib import Path
 
@@ -222,7 +227,7 @@ LINKS = [
 ]
 
 
-def display(frame, landmarks, scores, nav, observed, tracked, now):
+def display(frame, landmarks, scores, nav, observed, tracked, now, *, mini=False, buffer_full=True):
     h, w = frame.shape[:2]
 
     if landmarks is not None:
@@ -231,6 +236,25 @@ def display(frame, landmarks, scores, nav, observed, tracked, now):
             cv2.line(frame, pts[a], pts[b], (100, 225, 100), 2)
         for pt in pts:
             cv2.circle(frame, pt, 3, (100, 225, 100), -1)
+
+    if mini:
+        scale = min(MINI_SIZE[0] / w, MINI_SIZE[1] / h)
+        size = (max(1, round(w * scale)), max(1, round(h * scale)))
+        resized = cv2.resize(frame, size, interpolation=cv2.INTER_AREA)
+        preview = np.zeros((MINI_SIZE[1], MINI_SIZE[0], 3), dtype=np.uint8)
+        x, y = (MINI_SIZE[0] - size[0]) // 2, (MINI_SIZE[1] - size[1]) // 2
+        preview[y:y + size[1], x:x + size[0]] = resized
+        if nav.mode == "PAUSED":
+            color = (160, 160, 160)
+        elif (nav.mode == "REARMING" or not buffer_full or landmarks is None
+              or tracked < int(np.ceil(FRAMES * MIN_TRACKED))):
+            color = (80, 175, 255)
+        else:
+            color = (100, 225, 100)
+        center = (MINI_SIZE[0] - 13, 13)
+        cv2.circle(preview, center, 7, (20, 20, 20), -1, cv2.LINE_AA)
+        cv2.circle(preview, center, 5, color, -1, cv2.LINE_AA)
+        return preview
 
     panel = np.full((h, 410, 3), 28, dtype=np.uint8)
 
@@ -268,8 +292,6 @@ def display(frame, landmarks, scores, nav, observed, tracked, now):
                       (110, 110, 110) if i == 4 else color, -1)
         label(f"{score:.0%}", 332, y, size=0.35)
 
-    label("f9: default   f10: pause/resume", 12, h - 31, size=0.36)
-    label("f8: frame mode   -: quit", 12, h - 12, size=0.36)
     return cv2.hconcat((frame, panel))
 
 
@@ -277,7 +299,193 @@ def display(frame, landmarks, scores, nav, observed, tracked, now):
 # MAIN
 # ============================================================
 
-def main():
+WINDOW_NAME = "Gesture Navigation"
+MINI_SIZE = (320, 240)
+
+
+class PreviewWindow:
+    """Display-only controls; recognition and navigation never read these settings."""
+
+    def __init__(self, commands=None):
+        self.mode = "normal"
+        self.requested = "normal"
+        self._commands = Queue(maxsize=1)
+        self._stop = Event()
+        self._normal = None
+        self._ack_pending = False
+        self._managed = commands is not None
+        self._window_initialized = False
+        if commands is not None:
+            Thread(target=self._read_commands, args=(commands,), daemon=True).start()
+
+    def _read_commands(self, stream):
+        owned = False
+        try:
+            # A raw duplicate avoids a daemon thread locking sys.stdin at shutdown.
+            stream = os.fdopen(os.dup(stream.fileno()), "rb", buffering=0)
+            owned = True
+        except (AttributeError, OSError, ValueError):
+            pass
+        try:
+            for line in stream:
+                try:
+                    message = json.loads(line)
+                except (ValueError, TypeError):
+                    continue
+                if not isinstance(message, dict):
+                    continue
+                if message.get("command") == "stop":
+                    self._stop.set()
+                    return
+                mode = message.get("mode")
+                if message.get("command") == "view" and isinstance(mode, str) and mode in {"normal", "mini"}:
+                    self.request(mode)
+        finally:
+            if owned:
+                stream.close()
+            self._stop.set()
+
+    def request(self, mode):
+        if not isinstance(mode, str) or mode not in {"normal", "mini"}:
+            raise ValueError("Choose normal or mini view.")
+        try:
+            self._commands.get_nowait()
+        except Empty:
+            pass
+        self._commands.put_nowait(mode)
+
+    def poll(self):
+        try:
+            self.requested = self._commands.get_nowait()
+            self._ack_pending = True
+        except Empty:
+            pass
+        return not self._stop.is_set()
+
+    def _emit(self, error=None):
+        if self._managed:
+            print(json.dumps({"event": "view", "mode": self.mode, "error": error}), flush=True)
+        self._ack_pending = False
+
+    @staticmethod
+    def _native_window():
+        import AppKit
+        for window in AppKit.NSApplication.sharedApplication().windows():
+            if str(window.title()) == WINDOW_NAME:
+                return window
+        raise RuntimeError("Camera window is unavailable.")
+
+    def _remember_normal(self):
+        if sys.platform != "darwin":
+            return
+        window = self._native_window()
+        frame = window.frame()
+        self._normal = {
+            "frame": ((frame.origin.x, frame.origin.y), (frame.size.width, frame.size.height)),
+            "style": window.styleMask(), "level": window.level(),
+            "behavior": window.collectionBehavior(), "mouse": window.ignoresMouseEvents(),
+            "hide": window.hidesOnDeactivate(), "can_hide": window.canHide(),
+        }
+
+    def _show_frame(self, frame):
+        cv2.imshow(WINDOW_NAME, frame)
+        if self._window_initialized:
+            return
+        self._window_initialized = True
+        if sys.platform == "darwin":
+            try:
+                import AppKit
+                window = self._native_window()
+                window.setStyleMask_(window.styleMask() | AppKit.NSWindowStyleMaskClosable)
+            except Exception:
+                pass
+
+    def _apply_window_mode(self, mode):
+        if sys.platform != "darwin":
+            cv2.setWindowProperty(WINDOW_NAME, cv2.WND_PROP_TOPMOST, 1 if mode == "mini" else 0)
+            if mode == "mini":
+                cv2.moveWindow(WINDOW_NAME, 16, 16)
+            return
+        import AppKit
+        window = self._native_window()
+        if mode == "mini":
+            screen = window.screen() or AppKit.NSScreen.mainScreen()
+            visible = screen.visibleFrame()
+            width, height = MINI_SIZE
+            frame = ((visible.origin.x + visible.size.width - width - 16,
+                      visible.origin.y + 16), (width, height))
+            window.setStyleMask_(AppKit.NSWindowStyleMaskBorderless)
+            window.setLevel_(AppKit.NSFloatingWindowLevel)
+            behavior = (AppKit.NSWindowCollectionBehaviorCanJoinAllSpaces
+                        | AppKit.NSWindowCollectionBehaviorFullScreenAuxiliary
+                        | getattr(AppKit, "NSWindowCollectionBehaviorCanJoinAllApplications", 0))
+            window.setCollectionBehavior_(behavior)
+            window.setHidesOnDeactivate_(False)
+            window.setCanHide_(False)
+            window.setIgnoresMouseEvents_(True)
+            window.setFrame_display_(frame, True)
+            window.orderFrontRegardless()
+        elif self._normal is not None:
+            saved = self._normal
+            window.setStyleMask_(saved["style"])
+            window.setLevel_(saved["level"])
+            window.setCollectionBehavior_(saved["behavior"])
+            window.setHidesOnDeactivate_(saved["hide"])
+            window.setCanHide_(saved["can_hide"])
+            window.setIgnoresMouseEvents_(saved["mouse"])
+            window.setFrame_display_(saved["frame"], True)
+
+    def show(self, frame, landmarks, scores, nav, observed, tracked, now, *, buffer_full):
+        target = self.requested
+        changed = target != self.mode
+        if changed and self.mode == "normal":
+            try:
+                try:
+                    self._remember_normal()
+                except RuntimeError:
+                    initial = display(frame, landmarks, scores, nav, observed, tracked, now)
+                    self._show_frame(initial)
+                    self._remember_normal()
+            except Exception:
+                target = self.requested = self.mode
+                changed = False
+                self._emit("Could not switch camera view.")
+        screen = display(frame, landmarks, scores, nav, observed, tracked, now,
+                         mini=target == "mini", buffer_full=buffer_full)
+        self._show_frame(screen)
+        if changed:
+            try:
+                self._apply_window_mode(target)
+            except Exception:
+                self.requested = self.mode
+                try:
+                    self._apply_window_mode(self.mode)
+                except Exception:
+                    pass
+                restored = display(frame, landmarks, scores, nav, observed, tracked, now,
+                                   mini=self.mode == "mini", buffer_full=buffer_full)
+                self._show_frame(restored)
+                self._emit("Could not switch camera view.")
+            else:
+                self.mode = target
+                self._emit()
+        elif self._ack_pending:
+            self._emit()
+        # Pump native events, but do not interpret any keyboard shortcuts.
+        cv2.waitKey(1)
+        try:
+            if cv2.getWindowProperty(WINDOW_NAME, cv2.WND_PROP_VISIBLE) >= 1:
+                return True
+            if sys.platform == "darwin":
+                import AppKit
+                window = self._native_window()
+                return bool(window.isMiniaturized() or AppKit.NSApplication.sharedApplication().isHidden())
+        except (cv2.error, RuntimeError):
+            pass
+        return False
+
+
+def main(view_commands=None):
     torch.set_num_threads(2)
     model = load_model()
     camera = cv2.VideoCapture(0)
@@ -303,10 +511,11 @@ def main():
     mp_timestamp = -1
     minimum = int(np.ceil(FRAMES * MIN_TRACKED))
 
-    print("D=DEFAULT | SPACE=PAUSE | W=FRAMES | Q=QUIT")
+    view = PreviewWindow(view_commands)
+    print("CAMERA READY", flush=True)
 
     try:
-        while True:
+        while view.poll():
             ok, frame = camera.read()
             if not ok:
                 time.sleep(0.01)
@@ -358,34 +567,9 @@ def main():
                     smooth = None
                     tracked = 0
 
-            screen = display(
-                frame, landmarks, smooth, nav, observed, tracked, now
-            )
-            cv2.imshow("Gesture Navigation", screen)
-
-            key = cv2.waitKey(1) & 0xFF
-
-            if key == ord("q"):
+            if not view.show(frame, landmarks, smooth, nav, observed, tracked, now,
+                             buffer_full=len(buffer) == FRAMES):
                 break
-
-            if key in (ord("d"), ord(" ")):
-                mode = (
-                    "DEFAULT" if key == ord("d")
-                    else "DEFAULT" if nav.mode == "PAUSED"
-                    else "PAUSED"
-                )
-                nav.set_mode(mode)
-                clear_to_no_hand(buffer)
-                smooth = None
-                last_prediction = now
-
-            if key == ord("w"):
-                i = FRAME_OPTIONS.index(observed)
-                observed = FRAME_OPTIONS[(i + 1) % len(FRAME_OPTIONS)]
-                buffer.clear()
-                smooth = None
-                last_prediction = float("-inf")
-                print(f"FRAME MODE: {observed} x {FRAMES // observed}")
 
     finally:
         camera.release()

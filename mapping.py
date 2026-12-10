@@ -542,7 +542,7 @@ class CameraController:
         self.on_event = on_event
         self._lock = RLock()
         self._process = None
-        self._state = {'status': 'stopped', 'message': 'Stopped', 'last_event': None, 'last_action': None}
+        self._state = {'status': 'stopped', 'message': 'Stopped', 'last_event': None, 'last_action': None, 'view': 'normal', 'view_pending': False, 'view_error': ''}
 
     def snapshot(self):
         with self._lock:
@@ -553,7 +553,7 @@ class CameraController:
             if self._process and self._process.poll() is None:
                 return self.snapshot()
             self._state = {'status': 'starting', 'message': 'Starting camera...',
-                           'last_event': None, 'last_action': None}
+                           'last_event': None, 'last_action': None, 'view': 'normal', 'view_pending': False, 'view_error': ''}
             environment = os.environ.copy()
             environment.setdefault('MPLCONFIGDIR', str(Path(tempfile.gettempdir()) / 'gesture-controller-cache'))
             environment['PYTHONDONTWRITEBYTECODE'] = '1'
@@ -565,17 +565,32 @@ class CameraController:
                     'fallback = Path(sys.argv[1])\n'
                     'if not demo.WEIGHTS.is_file() and fallback.is_file():\n'
                     '    demo.WEIGHTS = fallback\n'
-                    'demo.main()\n')
+                    'demo.main(view_commands=sys.stdin)\n')
                 fallback = self.root / 'weights/gesture_cnn_120f_7class.pt'
                 process = subprocess.Popen(
                     [sys.executable, '-u', '-c', launch, str(fallback)], cwd=self.root,
-                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                     text=True, bufsize=1, env=environment)
             except OSError:
                 self._state.update(status='error', message='Could not start demo.py.')
                 return self.snapshot()
             self._process = process
             Thread(target=self._read_worker, args=(process,), daemon=True).start()
+            return self.snapshot()
+
+    def set_view(self, mode):
+        if not isinstance(mode, str) or mode not in {'normal', 'mini'}:
+            raise ValidationError('Choose normal or mini view.')
+        with self._lock:
+            process = self._process
+            if not process or process.poll() is not None:
+                raise ValidationError('Start the camera first.')
+            try:
+                process.stdin.write(json.dumps({'command': 'view', 'mode': mode}) + '\n')
+                process.stdin.flush()
+            except (OSError, ValueError):
+                raise ValidationError('Camera controls are unavailable. Restart the camera.')
+            self._state.update(view_pending=True, view_error='')
             return self.snapshot()
 
     def _read_worker(self, process):
@@ -586,8 +601,17 @@ class CameraController:
                     if process is not self._process:
                         continue
                     text = line.strip()
+                    try:
+                        control = json.loads(text)
+                    except ValueError:
+                        control = None
+                    if isinstance(control, dict) and control.get('event') == 'view':
+                        mode = control.get('mode')
+                        if isinstance(mode, str) and mode in {'normal', 'mini'}:
+                            self._state.update(view=mode, view_pending=False, view_error=control.get('error') or '')
+                        continue
                     event = re.match(r'^EVENT(?: #\d+)?: (.+?)(?: \||$)', text)
-                    if text in ('GESTURE NAV', 'D=DEFAULT | SPACE=PAUSE | W=FRAMES | Q=QUIT'):
+                    if text in ('CAMERA READY', 'GESTURE NAV', 'D=DEFAULT | SPACE=PAUSE | W=FRAMES | Q=QUIT'):
                         self._state.update(status='running', message='Running')
                     elif event:
                         gesture = event.group(1)
@@ -598,7 +622,7 @@ class CameraController:
             with self._lock:
                 if process is self._process:
                     self._state.update(status='stopped' if code == 0 else 'error',
-                                       message='Stopped' if code == 0 else 'Demo stopped. Check terminal output.')
+                                       message='Stopped' if code == 0 else 'Demo stopped. Check terminal output.', view='normal', view_pending=False, view_error='')
                     self._process = None
         finally:
             process.stdout.close()
@@ -607,17 +631,23 @@ class CameraController:
         with self._lock:
             process = self._process
             self._process = None
-            self._state.update(status='stopped', message='Stopped', last_event=None, last_action=None)
+            self._state.update(status='stopped', message='Stopped', last_event=None, last_action=None, view='normal', view_pending=False, view_error='')
         if process and process.poll() is None:
             try:
-                process.terminate()
-            except ProcessLookupError:
-                return self.snapshot()
-            try:
-                process.wait(timeout=4)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=2)
+                process.stdin.write(json.dumps({'command': 'stop'}) + '\n')
+                process.stdin.flush()
+                process.wait(timeout=1)
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                try:
+                    process.terminate()
+                    process.wait(timeout=3)
+                except ProcessLookupError:
+                    pass
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=2)
+        if process and process.stdin:
+            process.stdin.close()
         return self.snapshot()
 
 PAGE_HTML = r'''
@@ -646,6 +676,7 @@ PAGE_HTML = r'''
       <div class="controls">
         <button id="camera-start" type="button" disabled>Start camera</button>
         <button id="camera-stop" type="button" disabled>Stop camera</button>
+        <button id="camera-view" type="button" disabled>Mini view</button>
         <span id="camera-status" role="status">Stopped</span>
       </div>
       <p id="camera-event" hidden></p>
@@ -775,6 +806,7 @@ let committed = null, draft = null, etag = null, writeChain = Promise.resolve();
 let saveTimer = null, editVersion = 0, lastEventId = -1, conflicted = false;
 let pendingTest = null, countdownTimer = null, lastTestResultId = 0, testBusy = false;
 let cameraBusy = false;
+let viewBusy = false;
 let profileBusy = false;
 let cameraRequestError = "";
 
@@ -782,8 +814,11 @@ function renderCamera(state) {
   const active = ["starting", "running"].includes(state.status);
   $("camera-start").disabled = cameraBusy || active;
   $("camera-stop").disabled = cameraBusy || state.status === "stopped";
-  $("camera-status").textContent = cameraRequestError || state.message;
-  $("camera-status").classList.toggle("error", !!cameraRequestError || state.status === "error");
+  $("camera-view").disabled = cameraBusy || viewBusy || !!state.view_pending || state.status !== "running";
+  $("camera-view").textContent = state.view === "mini" ? "Normal view" : "Mini view";
+  $("camera-view").dataset.mode = state.view || "normal";
+  $("camera-status").textContent = cameraRequestError || state.view_error || state.message;
+  $("camera-status").classList.toggle("error", !!cameraRequestError || !!state.view_error || state.status === "error");
   $("camera-event").hidden = !state.last_event;
   $("camera-event").textContent = state.last_event ? `${state.last_event} — ${state.last_action.message}` : "";
 }
@@ -791,7 +826,7 @@ function renderCamera(state) {
 async function controlCamera(start) {
   cameraBusy = true;
   cameraRequestError = "";
-  $("camera-start").disabled = $("camera-stop").disabled = true;
+  $("camera-start").disabled = $("camera-stop").disabled = $("camera-view").disabled = true;
   try {
     const options = start ? {method: "POST", body: JSON.stringify({})} : {method: "DELETE"};
     const {data} = await api("/api/camera", options);
@@ -806,6 +841,23 @@ async function controlCamera(start) {
     $("camera-status").classList.add("error");
   }
 }
+
+$("camera-view").addEventListener("click", async () => {
+  if (viewBusy) return;
+  viewBusy = true;
+  cameraRequestError = "";
+  $("camera-view").disabled = true;
+  try {
+    const mode = $("camera-view").dataset.mode === "mini" ? "normal" : "mini";
+    const {data} = await api("/api/camera/view", {method: "POST", body: JSON.stringify({mode})});
+    viewBusy = false;
+    renderCamera(data);
+  } catch (error) {
+    cameraRequestError = error.message;
+    $("camera-status").textContent = error.message;
+    $("camera-status").classList.add("error");
+  } finally {viewBusy = false;}
+});
 
 $("camera-start").addEventListener("click", () => controlCamera(true));
 $("camera-stop").addEventListener("click", () => controlCamera(false));
@@ -1395,6 +1447,13 @@ def create_app(config_path=None, controller=None, token=None, port=5050):
         if data != {}:
             raise ValidationError('Send an empty JSON object to start the demo.')
         return (jsonify(camera.start()), 202)
+
+    @app.post('/api/camera/view')
+    def camera_view():
+        data = request.get_json()
+        if not isinstance(data, dict) or set(data) != {'mode'}:
+            raise ValidationError('Send a camera view mode.')
+        return jsonify(camera.set_view(data['mode'])), 202
 
     @app.delete('/api/camera')
     def stop_camera():
