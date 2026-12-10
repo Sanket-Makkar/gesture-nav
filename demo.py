@@ -230,6 +230,13 @@ LINKS = [
 def display(frame, landmarks, scores, nav, observed, tracked, now, *, mini=False, buffer_full=True):
     h, w = frame.shape[:2]
 
+    colors = {
+        "DEFAULT": (100, 225, 100),
+        "REARMING": (80, 175, 255),
+        "PAUSED": (160, 160, 160),
+    }
+    color = colors[nav.mode]
+
     if landmarks is not None:
         pts = [(int(x * w), int(y * h)) for x, y, z in landmarks]
         for a, b in LINKS:
@@ -244,13 +251,6 @@ def display(frame, landmarks, scores, nav, observed, tracked, now, *, mini=False
         preview = np.zeros((MINI_SIZE[1], MINI_SIZE[0], 3), dtype=np.uint8)
         x, y = (MINI_SIZE[0] - size[0]) // 2, (MINI_SIZE[1] - size[1]) // 2
         preview[y:y + size[1], x:x + size[0]] = resized
-        if nav.mode == "PAUSED":
-            color = (160, 160, 160)
-        elif (nav.mode == "REARMING" or not buffer_full or landmarks is None
-              or tracked < int(np.ceil(FRAMES * MIN_TRACKED))):
-            color = (80, 175, 255)
-        else:
-            color = (100, 225, 100)
         center = (MINI_SIZE[0] - 13, 13)
         cv2.circle(preview, center, 7, (20, 20, 20), -1, cv2.LINE_AA)
         cv2.circle(preview, center, 5, color, -1, cv2.LINE_AA)
@@ -261,13 +261,6 @@ def display(frame, landmarks, scores, nav, observed, tracked, now, *, mini=False
     def label(s, x, y, color=(235, 235, 235), size=0.43):
         cv2.putText(panel, str(s), (x, y),
                     cv2.FONT_HERSHEY_SIMPLEX, size, color, 1, cv2.LINE_AA)
-
-    colors = {
-        "DEFAULT": (100, 225, 100),
-        "REARMING": (80, 175, 255),
-        "PAUSED": (160, 160, 160),
-    }
-    color = colors[nav.mode]
 
     label(f"MODE: {nav.mode}", 12, 30, color, 0.65)
     label(f"INPUT: {observed} x {FRAMES // observed}", 12, 57)
