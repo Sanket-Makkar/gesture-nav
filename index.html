@@ -5,25 +5,26 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Gesture Controller</title>
 <style>
+
   body {font:16px Arial,sans-serif; margin:20px; color:#111}
-  main {max-width:960px}
+  main {max-width: 960px}
   h1 {font-size:24px}
   h2 {font-size:18px; margin-bottom:10px}
   section {margin-top:26px}
-  .controls {display:flex; align-items:center; gap:12px; flex-wrap:wrap; margin:10px 0}
+  .controls {display:flex; align-items: center; gap:12px; flex-wrap:wrap; margin:10px 0}
   input,select,button {font:inherit; padding:4px}
   table {border-collapse:collapse; width:100%; min-width:650px}
   th,td {border:1px solid #aaa; padding:7px; text-align:left}
   .table-wrap {overflow-x:auto}
   .signal {width:95%; box-sizing:border-box}
   .param {width:145px}
-  .action {display:flex; gap:6px}
-  .mapping-buttons {justify-content:space-between; width:100%; box-sizing:border-box}
+  .action {display:flex; gap: 6px}
+  .mapping-buttons {justify-content:space-between; width:100%}
   #save {margin-left:auto}
   .error {color:#b00020}
-  .hidden {display:none}
   #test-gesture {width:240px}
   #test-delay {width:65px}
+  
 </style>
 </head>
 <body>
@@ -33,7 +34,7 @@
 <span id="control-status">Disabled</span>
 <p id="error" class="error"></p>
 
-
+<!--  -->
 <!-- camera -->
 <section>
   <h2>Camera</h2>
@@ -72,7 +73,7 @@
 </section>
 
 
-<!-- test execute only -->
+<!-- test -->
 <section>
   <h2>Test</h2>
   <form id="test-form" class="controls">
@@ -88,122 +89,112 @@
 <script>
 "use strict";
 
+// varaible
 const $=id=>document.getElementById(id);
-const signals=["No Gesture","Swipe Left","Swipe Right","Open Twice","Grab","Swipe Up","Swipe Down"];
+const signals = ["No Gesture","Swipe Left","Swipe Right","Open Twice","Grab","Swipe Up","Swipe Down"];
 const names={key:"Key press",hotkey:"Shortcut",click:"Click",double_click:"Double click",scroll:"Scroll",hscroll:"Horizontal scroll"};
-const defaults={key:"left",hotkey:["command","c"],click:"left",double_click:"left",scroll:3,hscroll:3};
-let config=null;
+const defaults = {key:"left",hotkey:["command","c"],click:"left",double_click:"left",scroll:3,hscroll:3};
+let config = null;
 let dirty=false;
-let pending=null;
+let pending = null;
 let lastTest=0;
-let camera={status:"stopped",message:"Stopped",view:"normal"};
-
+let camera = {status:"stopped",message:"Stopped",view:"normal"};
 
 // talk to python
-async function api(path,method="GET",data=null) {
-  const options={method};
+async function api(path,method="GET",data = null) {
+  const options = {method};
   if(data!==null) {
     options.headers={"Content-Type":"application/json"};
-    options.body=JSON.stringify(data);
+    options.body = JSON.stringify(data);
   }
-  const response=await fetch(path,options);
+  const response = await fetch(path,options);
   const result=await response.json();
-  if(!response.ok) throw new Error(result.error || "Request failed");
+  if (!response.ok) throw new Error(result.error || "Request failed");
   return result;
 }
 
-
-// small html helpers
 function make(tag,cls="",text="") {
-  const node=document.createElement(tag);
-  node.className=cls;
+  const node = document.createElement(tag);
+  node.className = cls;
   if(text) node.textContent=text;
   return node;
 }
-
 function option(select,value,label=value) {
-  const item=make("option","",label);
-  item.value=value;
+  const item = make("option","",label);
+  item.value = value;
   select.append(item);
 }
-
 function changed() {
-  dirty=true;
+  dirty = true;
   $("save-status").textContent="Unsaved";
 }
-
 function updateGestures() {
   $("gestures").replaceChildren();
-  const all=new Set(signals);
+  const all = new Set(signals);
   for(const row of config.mappings) all.add(row.signal);
   for(const name of all) option($("gestures"),name);
 }
 
 
-// build mapping table
+
+// field for the action column
+function actionInput(row) {
+  const kind = row.action.type;
+  const isClick=kind==="click" || kind==="double_click";
+  const input = make(isClick ? "select" : "input","param");
+
+  if(isClick) {
+    for(const b of ["left","right","middle"]) option(input,b);
+  } else if(kind==="scroll" || kind==="hscroll") {
+    input.type = "number";
+    input.min=-100; input.max = 100; input.step=1;
+  } else {
+    input.placeholder=kind==="hotkey" ? "command+c" : "up + 3000";
+  }
+  if(Array.isArray(row.action.value)) input.value = row.action.value.join("+");
+  else input.value=row.action.value;
+
+  input.addEventListener("input",()=>{
+    let value = input.value;
+    if(kind==="hotkey") value=value.split("+").map(s=>s.trim());
+    if(kind==="scroll" || kind==="hscroll") value=Number(value);
+    row.action.value = value;
+    changed();
+  });
+  return input;
+}
+
+
+
+// draw the table again after adding or deleting a row
 function renderRows() {
   $("rows").replaceChildren();
-
   config.mappings.forEach((row,index)=>{
-    const tr=make("tr");
+    const tr = make("tr");
 
-    // gesture name
     const signal=make("input","signal");
-    signal.value=row.signal;
+    signal.value = row.signal;
     signal.placeholder="Gesture string";
-    signal.addEventListener("input",()=>{row.signal=signal.value;changed();});
+    signal.addEventListener("input",()=>{row.signal=signal.value; changed();});
     const cell1=make("td");
     cell1.append(signal);
 
-    // action type and value
     const type=make("select");
     for(const kind in names) option(type,kind,names[kind]);
-    type.value=row.action.type;
-
-    const field=make("div","action");
-    field.append(type);
-
-    function actionInput() {
-      const kind=row.action.type;
-      const isClick=kind==="click" || kind==="double_click";
-      const input=make(isClick ? "select" : "input","param");
-
-      // select for mouse, text for keys, number for scroll
-      if(isClick) {
-        for(const b of ["left","right","middle"]) option(input,b);
-      } else if(kind==="scroll" || kind==="hscroll") {
-        input.type="number";
-        input.min=-100;input.max=100;input.step=1;
-      } else {
-        input.type="text";
-        input.placeholder=kind==="hotkey" ? "command+c" : "up + 3000";
-      }
-      if(Array.isArray(row.action.value)) input.value=row.action.value.join("+");
-      else input.value=row.action.value;
-
-      input.addEventListener("input",()=>{
-        let value=input.value;
-        if(kind==="hotkey") value=value.split("+").map(s=>s.trim());
-        if(kind==="scroll" || kind==="hscroll") value=Number(value);
-        row.action.value=value;
-        changed();
-      });
-      return input;
-    }
-
-    field.append(actionInput());
+    type.value = row.action.type;
+    const field = make("div","action");
+    field.append(type,actionInput(row));
     type.addEventListener("change",()=>{
-      row.action={type:type.value,value:structuredClone(defaults[type.value])};
-      field.lastElementChild.replaceWith(actionInput());
+      row.action = {type:type.value,value:structuredClone(defaults[type.value])};
+      field.lastElementChild.replaceWith(actionInput(row));
       changed();
     });
     const cell2=make("td");
     cell2.append(field);
 
-    // enable and delete
-    const check=make("input");
+    const check = make("input");
     check.type="checkbox";
-    check.checked=row.enabled;
+    check.checked = row.enabled;
     check.addEventListener("change",()=>{row.enabled=check.checked;changed();});
     const cell3=make("td");
     cell3.append(check);
@@ -213,29 +204,25 @@ function renderRows() {
       config.mappings.splice(index,1);
       renderRows();changed();
     });
-    const cell4=make("td");
+    const cell4 = make("td");
     cell4.append(del);
-
     tr.append(cell1,cell2,cell3,cell4);
     $("rows").append(tr);
   });
   updateGestures();
 }
 
-
-// save or load profiles
 function showConfig(data) {
-  config=data;
-  dirty=false;
+  config = data;
+  dirty = false;
   $("profile").value=config.active_profile;
-  $("enabled").checked=config.enabled;
+  $("enabled").checked = config.enabled;
   $("control-status").textContent=config.enabled ? "Active" : "Disabled";
-  $("save-status").textContent="Saved";
+  $("save-status").textContent = "Saved";
   renderRows();
 }
-
 async function save() {
-  const data=await api("/api/config","PUT",config);
+  const data = await api("/api/config","PUT",config);
   showConfig(data);
 }
 
@@ -243,17 +230,15 @@ $("save").addEventListener("click",async()=>{
   try {await save();$("error").textContent="";}
   catch(e) {$("error").textContent=e.message;}
 });
-
 $("add").addEventListener("click",()=>{
   config.mappings.push({signal:"",enabled:true,action:{type:"key",value:"left"}});
   renderRows();changed();
 });
-
 $("profile").addEventListener("change",async()=>{
-  const next=Number($("profile").value);
+  const next = Number($("profile").value);
   try {
     if(dirty) await save();
-    const data=await api("/api/profile","POST",{profile:next});
+    const data = await api("/api/profile","POST",{profile:next});
     showConfig(data);
     $("error").textContent="";
   } catch(e) {
@@ -261,10 +246,9 @@ $("profile").addEventListener("change",async()=>{
     $("error").textContent=e.message;
   }
 });
-
 $("enabled").addEventListener("change",async()=>{
-  const old=config.enabled;
-  config.enabled=$("enabled").checked;
+  const old = config.enabled;
+  config.enabled = $("enabled").checked;
   try {await save();$("error").textContent="";}
   catch(e) {
     config.enabled=old;
@@ -274,77 +258,73 @@ $("enabled").addEventListener("change",async()=>{
 });
 
 
-// camera controls
+
+// camera buttons
 function renderCamera(state) {
-  camera=state;
-  const active=state.status==="running" || state.status==="starting";
-  $("start-camera").disabled=active;
+  camera = state;
+  const active = state.status==="running" || state.status==="starting";
+  $("start-camera").disabled = active;
   $("stop-camera").disabled=state.status==="stopped";
   $("view-camera").disabled=state.status!=="running" || !!state.view_pending;
-  $("view-camera").textContent=state.view==="mini" ? "Normal view" : "Mini view";
-  $("camera-status").textContent=state.view_error || state.message;
+  $("view-camera").textContent = state.view==="mini" ? "Normal view" : "Mini view";
+  $("camera-status").textContent = state.view_error || state.message;
   $("camera-event").textContent=state.last_event ? state.last_event+" — "+(state.last_action?.message || "") : "";
 }
-
 async function cameraRequest(method,path,data=null) {
   try {renderCamera(await api(path,method,data));$("error").textContent="";}
   catch(e) {$("error").textContent=e.message;}
 }
-
 $("start-camera").onclick=()=>cameraRequest("POST","/api/camera",{});
 $("stop-camera").onclick=()=>cameraRequest("DELETE","/api/camera");
 $("view-camera").onclick=()=>{
-  const mode=camera.view==="mini" ? "normal" : "mini";
+  const mode = camera.view==="mini" ? "normal" : "mini";
   cameraRequest("POST","/api/camera/view",{mode});
 };
 
-
-// test button always executes
+// test now or after a delay
 $("test-form").addEventListener("submit",async(e)=>{
   e.preventDefault();
   try {
     if(pending) {
-      const result=await api("/api/test","DELETE");
+      const result = await api("/api/test","DELETE");
       pending=null;
       $("test-result").textContent=result.message || "Cancelled";
     } else {
       if(dirty) await save();
-      const gesture=$("test-gesture").value.trim();
-      const delay_ms=Math.round(Number($("test-delay").value)*1000);
-      const result=await api("/api/test","POST",{gesture,delay_ms});
+      const gesture = $("test-gesture").value.trim();
+      const delay_ms = Math.round(Number($("test-delay").value)*1000);
+      const result = await api("/api/test","POST",{gesture,delay_ms});
       if(result.status==="scheduled") pending=result;
       else $("test-result").textContent=result.message+" — "+(result.action || gesture);
     }
     updateTest();
-  } catch(err) {$("test-result").textContent=err.message;}
+  } catch(err) {
+    $("test-result").textContent=err.message;
+  }
 });
-
 function updateTest() {
-  $("test-button").textContent=pending ? "Cancel" : "Launch";
+  $("test-button").textContent = pending ? "Cancel" : "Launch";
   $("test-gesture").disabled=!!pending;
   $("test-delay").disabled=!!pending;
   if(pending) {
-    const secs=Math.max(0,Math.ceil((Date.parse(pending.scheduled_for)-Date.now())/1000));
-    $("test-result").textContent="Launching in "+secs+" s";
+    const seconds = Math.max(0,Math.ceil((Date.parse(pending.scheduled_for)-Date.now())/1000));
+    $("test-result").textContent="Launching in "+seconds+" s";
   }
 }
 
-
-// get test and camera status every second
+// check camera status and tests every second
 async function refresh() {
   try {
-    const data=await api("/api/status");
+    const data = await api("/api/status");
     renderCamera(data.camera);
-    if(data.pending_test) pending=data.pending_test;
-    else pending=null;
-
+    pending=data.pending_test || null;
     if(data.test_result && data.test_result.test_id>lastTest) {
-      lastTest=data.test_result.test_id;
+      lastTest = data.test_result.test_id;
       $("test-result").textContent=data.test_result.message || data.test_result.status;
     }
     updateTest();
-    if(config && !dirty && !$("enabled").disabled) {
-      config.enabled=data.enabled;
+    if(config && !dirty) {
+      config.enabled = data.enabled;
       $("enabled").checked=data.enabled;
       $("control-status").textContent=data.enabled ? "Active" : "Disabled";
     }
@@ -352,7 +332,6 @@ async function refresh() {
     $("error").textContent="Connection lost: "+e.message;
   }
 }
-
 async function start() {
   try {
     showConfig(await api("/api/config"));
@@ -360,11 +339,9 @@ async function start() {
     setInterval(refresh,1000);
   } catch(e) {$("error").textContent=e.message;}
 }
-
 window.addEventListener("beforeunload",e=>{
   if(dirty) {e.preventDefault();e.returnValue="";}
 });
-
 start();
 </script>
 </body>
