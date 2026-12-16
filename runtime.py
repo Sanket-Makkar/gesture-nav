@@ -1,236 +1,179 @@
-
-"""Real-time gesture recognition runtime."""
-
 import time
 from collections import deque
 from pathlib import Path
 
-import cv2
-import mediapipe as mp
 import numpy as np
 import torch
 
-from model import get_model, WINDOW_SIZE, CLASSES
+from model import CLASSES, INPUT_DIM, WINDOW_SIZE, load_model
+
+MODEL_PATH = Path(__file__).resolve().parent / "weights" / "gesture_cnn.pt"
+PREDICT_EVERY = 0.025
+EMA_WEIGHT = 0.44
+MIN_TRACKED = 0.50
+COOLDOWN = 0.025
+RELEASE_TIME = 0.025
+NEUTRAL_COUNT = 2
+
+# Existing demo thresholds; these have not been recalibrated.
+THRESHOLDS = {
+    1: (0.60, 0.04), 2: (0.50, 0.04), 3: (0.45, 0.12),
+    5: (0.45, 0.18), 6: (0.53, 0.22),
+}
 
 
-ROOT = Path(__file__).resolve().parent
-MODEL_PATH = ROOT / "weights/gesture_cnn_10f.pt"
-LANDMARKER_PATH = ROOT / "weights/hand_landmarker.task"
+def classify(probabilities):
+    winner = int(np.argmax(probabilities))
+    if winner == 0:
+        return None, "NO GESTURE"
+    if winner == 4:
+        return None, "GRAB IGNORED"
+    confidence = float(probabilities[winner])
+    margin = confidence - float(np.max(np.delete(probabilities, winner)))
+    min_confidence, min_margin = THRESHOLDS[winner]
+    if confidence < min_confidence:
+        return None, "LOW CONFIDENCE"
+    if margin < min_margin:
+        return None, "LOW MARGIN"
+    return winner, f"{confidence:.0%} / margin {margin:.0%}"
 
-SAMPLE_INTERVAL = 0.20
-HISTORY_SECONDS = (WINDOW_SIZE - 1) * SAMPLE_INTERVAL
-MAX_SAMPLE_AGE = 0.2
-SMOOTHING = 0.35
+
+class Navigation:
+    def __init__(self):
+        self.mode = "DEFAULT"
+        self.status = "READY"
+        self.last_event = 0
+        self.event_at = float("-inf")
+        self.events = 0
+        self.no_hand_since = None
+        self.neutral = 0
+
+    def _rearm(self, now, released=False):
+        if now - self.event_at >= COOLDOWN and (released or self.neutral >= NEUTRAL_COUNT):
+            self.mode = "DEFAULT"
+            self.status = "READY"
+            self.neutral = 0
+            self.no_hand_since = None
+            print("STATE: REARMING -> DEFAULT", flush=True)
+
+    def observe(self, detected, now):
+        if self.mode != "REARMING":
+            return
+        if detected:
+            self.no_hand_since = None
+            return
+        self.neutral = 0
+        if self.no_hand_since is None:
+            self.no_hand_since = now
+        self._rearm(now, now - self.no_hand_since >= RELEASE_TIME)
+
+    def predict(self, probabilities, now):
+        if self.mode == "REARMING":
+            self.neutral = self.neutral + 1 if np.argmax(probabilities) == 0 else 0
+            self._rearm(now)
+            return None
+        gesture, self.status = classify(probabilities)
+        if gesture is None:
+            return None
+        self.last_event = gesture
+        self.event_at = now
+        self.events += 1
+        self.mode = "REARMING"
+        self.no_hand_since = None
+        self.neutral = 0
+        print(f"EVENT #{self.events}: {CLASSES[gesture]} | {self.status}", flush=True)
+        return gesture
+
+
+class FrameBuffer:
+    def __init__(self, observations=WINDOW_SIZE):
+        if observations not in (30, WINDOW_SIZE):
+            raise ValueError("observations must be 30 or 120")
+        self.observations = observations
+        self.frames = deque(maxlen=observations)
+
+    def append(self, landmarks):
+        detected = landmarks is not None
+        features = (np.asarray(landmarks, dtype=np.float32).reshape(INPUT_DIM).copy()
+                    if detected else np.zeros(INPUT_DIM, dtype=np.float32))
+        self.frames.append((features, detected))
+
+    @property
+    def tracked(self):
+        return sum(detected for _, detected in self.frames)
+
+    @property
+    def ready(self):
+        return (len(self.frames) == self.observations
+                and self.tracked >= self.observations * MIN_TRACKED)
+
+    def model_input(self):
+        if not self.ready:
+            raise ValueError("window is not ready")
+        samples = np.stack([features for features, _ in self.frames])
+        if self.observations == WINDOW_SIZE:
+            return samples
+        # Legacy comparison mode: repeat 30 observations into 120 timesteps.
+        return np.repeat(samples, WINDOW_SIZE // self.observations, axis=0)
+
+    def clear(self):
+        self.frames.clear()
 
 
 class GestureRuntime:
-    def __init__(self, device=None):
-        # For this small CNN, CPU is a sensible default.
+    def __init__(self, device=None, weights=MODEL_PATH, observations=WINDOW_SIZE,
+                 download=True):
+        from landmarker import HandLandmarker
+
         self.device = torch.device(device or "cpu")
-
-        self.model = get_model().to(self.device).eval()
-        self.trained = MODEL_PATH.is_file()
-
-        if self.trained:
-            state = torch.load(
-                MODEL_PATH,
-                map_location="cpu",
-                weights_only=True,
-            )
-            self.model.load_state_dict(state)
-            print("Loaded model:", MODEL_PATH.name)
-        else:
-            print("No trained model found:", MODEL_PATH)
-
-        options = mp.tasks.vision.HandLandmarkerOptions(
-            base_options=mp.tasks.BaseOptions(
-                model_asset_path=str(LANDMARKER_PATH)
-            ),
-            running_mode=mp.tasks.vision.RunningMode.VIDEO,
-            num_hands=1,
-        )
-
-        self.landmarker = (
-            mp.tasks.vision.HandLandmarker.create_from_options(options)
-        )
-
+        self.model = load_model(weights, self.device)
+        self.buffer = FrameBuffer(observations)
+        self.nav = Navigation()
+        self.landmarker = HandLandmarker(download=download)
         self.landmarks = None
+        self.scores = None
         self.prediction = None
+        self.last_prediction = float("-inf")
+        self.latency = {"Total": 0.0, "Spatial": 0.0, "Temporal": 0.0}
 
-        # Full timestamped history, covering approximately 3.6 seconds.
-        self._history = deque()
+    @property
+    def landmark_window(self):
+        return [features for features, _ in self.buffer.frames]
 
-        # Ten temporally spaced samples for the CNN and demo display.
-        self.landmark_window = deque(maxlen=WINDOW_SIZE)
-
-        self._smoothed = None
-        self._last_timestamp_ms = -1
-
-        self.latency = {
-            "Total": 0.0,
-            "Spatial": 0.0,
-            "Temporal": 0.0,
-        }
-
-        print(
-            f"Temporal sampling: {WINDOW_SIZE} frames, "
-            f"{SAMPLE_INTERVAL:.1f}s apart, "
-            f"{HISTORY_SECONDS:.1f}s history"
-        )
-
-    def _sample_window(self, now):
-        """Select frames approximately 0.4 seconds apart."""
-
-        if not self._history:
-            return None
-
-        timestamps = np.array(
-            [row[0] for row in self._history],
-            dtype=np.float64,
-        )
-
-        available = now - timestamps[0]
-
-        count = min(
-            WINDOW_SIZE,
-            1 + int((available + 1e-6) / SAMPLE_INTERVAL),
-        )
-
-        targets = now - (
-            np.arange(count - 1, -1, -1) * SAMPLE_INTERVAL
-        )
-
-        # Use the most recent recorded frame at or before each target.
-        indices = np.searchsorted(
-            timestamps, targets, side="right"
-        ) - 1
-
-        self.landmark_window.clear()
-
-        if np.any(indices < 0):
-            return None
-
-        # Avoid selecting stale frames if processing falls behind.
-        ages = targets - timestamps[indices]
-
-        if np.any(ages > MAX_SAMPLE_AGE):
-            return None
-
-        samples = np.stack(
-            [self._history[int(i)][1] for i in indices]
-        ).astype(np.float32)
-
-        self.landmark_window.extend(samples)
-
-        if count < WINDOW_SIZE:
-            return None
-
-        return samples
-
-    def process_frame(self, frame):
+    def process_frame(self, frame, now=None):
         start = time.perf_counter()
-        now = time.monotonic()
-
-        # MediaPipe VIDEO mode requires strictly increasing timestamps.
-        timestamp_ms = max(
-            int(now * 1000),
-            self._last_timestamp_ms + 1,
-        )
-        self._last_timestamp_ms = timestamp_ms
-
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-
-        image = mp.Image(
-            image_format=mp.ImageFormat.SRGB,
-            data=np.ascontiguousarray(rgb),
-        )
-
-        result = self.landmarker.detect_for_video(
-            image, timestamp_ms
-        )
-
-        if result.hand_landmarks:
-            self.landmarks = np.array(
-                [
-                    (point.x, point.y, point.z)
-                    for point in result.hand_landmarks[0]
-                ],
-                dtype=np.float32,
-            )
-
-            features = self.landmarks.reshape(-1)
-        else:
-            self.landmarks = None
-            features = np.zeros(63, dtype=np.float32)
-            self._smoothed = None
-
+        now = time.monotonic() if now is None else now
+        self.landmarks = self.landmarker.detect(frame, now=now)
         spatial_end = time.perf_counter()
-
-        # Store each processed frame with its actual timestamp.
-        self._history.append((now, features))
-
-        # Keep the frame immediately preceding the oldest target.
-        cutoff = now - HISTORY_SECONDS
-
-        while (
-            len(self._history) > 2
-            and self._history[1][0] <= cutoff
-        ):
-            self._history.popleft()
-
-        samples = self._sample_window(now)
-
+        detected = self.landmarks is not None
+        self.buffer.append(self.landmarks)
+        self.nav.observe(detected, now)
         self.prediction = None
 
-        if self.trained and self.landmarks is None:
-            # No visible hand: avoid reporting stale gestures.
-            probabilities = [1.0] + [0.0] * (len(CLASSES) - 1)
-
-            self.prediction = {
-                "label": CLASSES[0],
-                "confidence": 1.0,
-                "probabilities": probabilities,
-            }
-
-        elif self.trained and samples is not None:
-            x = torch.from_numpy(
-                samples.copy()
-            ).unsqueeze(0).to(self.device)
-
+        if not detected:
+            self.scores = None
+            self.prediction = {"label": CLASSES[0], "confidence": 1.0,
+                               "probabilities": [1.0] + [0.0] * (len(CLASSES) - 1)}
+        elif self.buffer.ready and now - self.last_prediction >= PREDICT_EVERY:
+            self.last_prediction = now
+            x = torch.from_numpy(self.buffer.model_input()).unsqueeze(0).to(self.device)
             with torch.inference_mode():
-                logits = self.model(x)
-                probabilities = torch.softmax(
-                    logits, dim=-1
-                )[0].cpu().numpy()
-
-            # Smooth consecutive probability distributions.
-            if self._smoothed is None:
-                self._smoothed = probabilities
-            else:
-                self._smoothed = (
-                    SMOOTHING * self._smoothed
-                    + (1 - SMOOTHING) * probabilities
-                )
-
-            index = int(np.argmax(self._smoothed))
-
-            self.prediction = {
-                "label": CLASSES[index],
-                "confidence": float(self._smoothed[index]),
-                "probabilities": self._smoothed.tolist(),
-            }
-
-        if self.device.type == "mps":
-            torch.mps.synchronize()
+                scores = self.model(x).softmax(dim=-1)[0].cpu().numpy()
+            self.scores = (scores if self.scores is None else
+                           EMA_WEIGHT * scores + (1 - EMA_WEIGHT) * self.scores)
+            index = int(self.scores.argmax())
+            self.prediction = {"label": CLASSES[index],
+                               "confidence": float(self.scores[index]),
+                               "probabilities": self.scores.tolist()}
+            if self.nav.predict(self.scores, now) is not None:
+                # Do not reuse observations that already triggered an action.
+                self.buffer.clear()
+                self.scores = None
 
         end = time.perf_counter()
-
-        self.latency = {
-            "Total": (end - start) * 1000,
-            "Spatial": (spatial_end - start) * 1000,
-            "Temporal": (end - spatial_end) * 1000,
-        }
-
+        self.latency = {"Total": (end - start) * 1000,
+                        "Spatial": (spatial_end - start) * 1000,
+                        "Temporal": (end - spatial_end) * 1000}
         return self.prediction
 
     def close(self):
