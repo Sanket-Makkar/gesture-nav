@@ -21,7 +21,7 @@ from torch.nn import functional as F
 # ============================================================
 
 ROOT = Path(__file__).resolve().parent
-WEIGHTS = ROOT / "weights/gesture_cnn_120f_7class.pt"
+WEIGHTS = ROOT / "weights/gesture_cnn_120f_7class (2).pt"
 HAND_MODEL = ROOT / "weights/hand_landmarker.task"
 
 NAMES = [
@@ -30,13 +30,13 @@ NAMES = [
 ]
 
 FRAMES = 120
-FRAME_OPTIONS = (30, 40, 20, 120)
-PREDICT_EVERY = 0.5
-EMA_WEIGHT = 0.80
-MIN_TRACKED = 0.10
+FRAME_OPTIONS = (30,)
+PREDICT_EVERY = 0.025
+EMA_WEIGHT = 0.44
+MIN_TRACKED = 0.50
 
-COOLDOWN = 0.01
-RELEASE_TIME = 0.1
+COOLDOWN = 0.025
+RELEASE_TIME = 0.025
 NEUTRAL_COUNT = 2
 
 # Confidence, margin. Grab (4) is intentionally absent.
@@ -47,6 +47,10 @@ THRESHOLDS = {
     5: (0.45, 0.18),
     6: (0.53, 0.22),
 }
+
+CAMERA_INDEX = 0
+CAMERA_WIDTH = 480
+CAMERA_HEIGHT = 360
 
 ACTIONS = tuple(THRESHOLDS)
 
@@ -188,9 +192,6 @@ class Navigation:
         self.try_rearm(now)
 
     def predict(self, probabilities, now):
-        if self.mode == "PAUSED":
-            return None
-
         if self.mode == "REARMING":
             self.neutral = (
                 self.neutral + 1 if np.argmax(probabilities) == 0 else 0
@@ -233,7 +234,6 @@ def display(frame, landmarks, scores, nav, observed, tracked, now, *, mini=False
     colors = {
         "DEFAULT": (100, 225, 100),
         "REARMING": (80, 175, 255),
-        "PAUSED": (160, 160, 160),
     }
     color = colors[nav.mode]
 
@@ -481,13 +481,13 @@ class PreviewWindow:
 def main(view_commands=None):
     torch.set_num_threads(2)
     model = load_model()
-    camera = cv2.VideoCapture(0)
+    camera = cv2.VideoCapture(CAMERA_INDEX)
 
     if not camera.isOpened():
         raise RuntimeError("Cannot open webcam")
 
-    camera.set(cv2.CAP_PROP_FRAME_WIDTH, 480)
-    camera.set(cv2.CAP_PROP_FRAME_HEIGHT, 360)
+    camera.set(cv2.CAP_PROP_FRAME_WIDTH, CAMERA_WIDTH)
+    camera.set(cv2.CAP_PROP_FRAME_HEIGHT, CAMERA_HEIGHT)
 
     options = mp.tasks.vision.HandLandmarkerOptions(
         base_options=mp.tasks.BaseOptions(model_asset_path=str(HAND_MODEL)),
@@ -539,8 +539,7 @@ def main(view_commands=None):
             nav.observe(detected, now)
 
             ready = (
-                nav.mode != "PAUSED"
-                and len(buffer) == FRAMES
+                len(buffer) == FRAMES
                 and detected
                 and tracked >= minimum
                 and now - last_prediction >= PREDICT_EVERY
