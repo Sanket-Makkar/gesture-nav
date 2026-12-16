@@ -1,9 +1,4 @@
 import time
-import json
-import os
-import sys
-from queue import Empty, Queue
-from threading import Event, Thread
 from collections import deque
 from pathlib import Path
 
@@ -15,8 +10,6 @@ from model import load_model as load_cnn
 from landmarker import HandLandmarker
 from display import PreviewWindow
 
-
-# Settings
 ROOT = Path(__file__).resolve().parent
 WEIGHTS = ROOT / "weights/gesture_cnn_120f_7class (2).pt"
 OBSERVED_FRAMES = 30
@@ -41,6 +34,7 @@ CAMERA_INDEX = 0
 CAMERA_WIDTH = 480
 CAMERA_HEIGHT = 360
 
+
 def load_model():
     model = load_cnn(WEIGHTS)
     hidden = model.projection[0].out_features
@@ -48,22 +42,24 @@ def load_model():
     return model
 
 
-# Buffer helpers
 def add_frame(buffer, features, detected, observed):
-    # Repeat live observations to match the training input length.
+    # Four copies per webcam observation when observed=30.
     for _ in range(FRAMES // observed):
         buffer.append((features.copy(), detected))
+
+
 def clear_to_no_hand(buffer):
     buffer.clear()
     zero = np.zeros(INPUT_DIM, dtype=np.float32)
     buffer.extend((zero.copy(), False) for _ in range(FRAMES))
 
-# classification helpers
+
 def infer(model, buffer):
     x = np.stack([features for features, _ in buffer])
     with torch.inference_mode():
         logits = model(torch.from_numpy(x).unsqueeze(0))
         return logits.softmax(dim=-1)[0].numpy()
+
 
 def classify(p):
     winner = int(np.argmax(p))
@@ -73,6 +69,7 @@ def classify(p):
         return None, "GRAB IGNORED"
 
     confidence = float(p[winner])
+    # The margin compares only actionable classes (Equation 8).
     runner = max(float(p[i]) for i in ACTIONS if i != winner)
     margin = confidence - runner
     min_conf, min_margin = THRESHOLDS[winner]
@@ -85,7 +82,6 @@ def classify(p):
     return winner, f"{confidence:.0%} / margin {margin:.0%}"
 
 
-# Gesture rearming setup - rearm if gesture, then wait for no hand or neutral gesture before allowing another gesture
 class Navigation:
     def __init__(self):
         self.mode = "DEFAULT"
@@ -145,10 +141,10 @@ class Navigation:
         self.last_event = gesture
         self.event_at = now
         self.events += 1
-
         print(f"EVENT #{self.events}: {NAMES[gesture]} | {detail}")
         self.set_mode("REARMING")
         return gesture
+
 
 def main(view_commands=None):
     torch.set_num_threads(2)
@@ -161,7 +157,6 @@ def main(view_commands=None):
 
     camera.set(cv2.CAP_PROP_FRAME_WIDTH, CAMERA_WIDTH)
     camera.set(cv2.CAP_PROP_FRAME_HEIGHT, CAMERA_HEIGHT)
-
     try:
         tracker = HandLandmarker(download=False)
     except Exception:
@@ -177,7 +172,6 @@ def main(view_commands=None):
 
     view = PreviewWindow(view_commands)
     print("CAMERA READY", flush=True)
-
     try:
         while view.poll():
             ok, frame = camera.read()
@@ -189,7 +183,6 @@ def main(view_commands=None):
             landmarks = tracker.detect(frame, now=now)
             features = (landmarks.reshape(INPUT_DIM) if landmarks is not None
                         else np.zeros(INPUT_DIM, dtype=np.float32))
-
             detected = landmarks is not None
             add_frame(buffer, features, detected, observed)
             tracked = sum(flag for _, flag in buffer)
@@ -201,7 +194,6 @@ def main(view_commands=None):
                 and tracked >= minimum
                 and now - last_prediction >= PREDICT_EVERY
             )
-
             if ready:
                 last_prediction = now
                 raw = infer(model, buffer)
@@ -215,7 +207,6 @@ def main(view_commands=None):
                     clear_to_no_hand(buffer)
                     smooth = None
                     tracked = 0
-
             if not view.show(frame, landmarks, smooth, nav, observed, tracked, now):
                 break
 
