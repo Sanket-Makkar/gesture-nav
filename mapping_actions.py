@@ -1,281 +1,183 @@
-import argparse
-import json
-from copy import deepcopy
-from datetime import datetime, timedelta, timezone
-from pathlib import Path
+import string
+import sys
+import time
 from threading import RLock, Timer
 
-from flask import Flask, jsonify, request
-from mapping_actions import ActionController, ValidationError, check_action, describe_action
-from mapping_camera import CameraController
+
+class ValidationError(ValueError):
+    pass
 
 
-# paths and default mappings
-ROOT = Path(__file__).resolve().parent
-CONFIG=ROOT/'mapping_config.json'
-DEFAULT_ROWS = [
-    {'signal':'Swipe Left','action':{'type':'key','value':'left'},'enabled':True},
-    {'signal':'Swipe Right','action':{'type':'key','value':'right'},'enabled':True},
-    {'signal':'Grab','action':{'type':'click','value':'left'},'enabled':True}
-]
+KEYS = set(string.ascii_lowercase + string.digits + "`-=[]\\;',./")
+KEYS.update({'left','right','up','down','enter','space','tab','esc','backspace',
+             'delete','home','end','pageup','pagedown','command','ctrl','alt',
+             'shift','capslock'})
+KEYS.update('f' + str(i) for i in range(1,21))
+MODS = {'command','ctrl','alt','shift'}
+ALIASES={'cmd':'command','option':'alt','control':'ctrl','return':'enter','escape':'esc'}
 
 
-
-# check mapping rows before saving
-def check_rows(rows):
-    if not isinstance(rows,list):
-        raise ValidationError('Invalid mappings')
-    names = set()
-    result = []
-    for row in rows:
-        if not isinstance(row,dict):
-            raise ValidationError('Invalid mapping row')
-        name = row.get('signal')
-        if not isinstance(name,str) or not name.strip():
-            raise ValidationError('Enter a gesture name')
-        name = name.strip()
-        if name in names:
-            raise ValidationError('Gesture names must be unique')
-        if type(row.get('enabled')) is not bool:
-            raise ValidationError('Invalid enabled value')
-        names.add(name)
-        result.append({'signal':name, 'enabled':row['enabled'],
-                       'action':check_action(row.get('action'))})
-    return result
+def key_name(value):
+    if not isinstance(value,str):
+        raise ValidationError('Enter a key')
+    name = value.strip().lower()
+    name=ALIASES.get(name, name)
+    if name not in KEYS:
+        raise ValidationError('Unknown key: '+name)
+    return name
 
 
+# hold time goes after the key, like up + 3000
+def key_and_time(value):
+    if not isinstance(value,str):
+        raise ValidationError('Enter a key')
+    parts = value.split('+')
+    if len(parts) == 1:
+        return key_name(parts[0]),0
+    if len(parts) != 2 or not parts[1].strip().isdigit():
+        raise ValidationError('Use key + milliseconds')
+    ms = int(parts[1].strip())
+    if ms < 1 or ms > 30000:
+        raise ValidationError('Hold time must be 1 to 30000 ms')
+    return key_name(parts[0]),ms
 
-# config and profiles
-class Settings:
-    # load saved config
-    def __init__(self,path):
-        self.path = Path(path)
+
+def check_action(action):
+    if not isinstance(action,dict):
+        raise ValidationError('Choose an action')
+    kind = action.get('type')
+    value=action.get('value')
+
+    if kind == 'key':
+        key,ms = key_and_time(value)
+        value = key if not ms else f'{key} + {ms}'
+    elif kind == 'hotkey':
+        if not isinstance(value,list) or not 2<=len(value)<=5:
+            raise ValidationError('Shortcut should look like command+c')
+        value = [key_name(k) for k in value]
+        if any(k not in MODS for k in value[:-1]) or value[-1] in MODS:
+            raise ValidationError('Put shortcut modifiers first')
+    elif kind in ('click', 'double_click'):
+        if value not in ('left','right','middle'):
+            raise ValidationError('Choose left, right or middle click')
+    elif kind in ('scroll','hscroll'):
+        if type(value) is not int or value==0 or abs(value)>100:
+            raise ValidationError('Scroll must be from -100 to 100, not 0')
+    else:
+        raise ValidationError('Unknown action type')
+    return {'type':kind,'value':value}
+
+
+def describe_action(action):
+    kind = action['type']
+    value=action['value']
+    if kind=='hotkey':
+        return 'Shortcut: ' + ' + '.join(value)
+    if kind == 'key':
+        return 'Key: '+value
+    if kind=='scroll':
+        return 'Scroll: '+str(value)
+    if kind=='hscroll':
+        return 'Horizontal scroll: '+str(value)
+    return kind.replace('_',' ').title()+': '+str(value)
+
+
+# keyboard and mouse stuff
+class ActionController:
+    def __init__(self,backend=None):
+        self.backend = backend
+        self.held={}
         self.lock = RLock()
-        self.enabled = False  # always start disabled
-        self.active=1
-        self.profiles = [deepcopy(DEFAULT_ROWS) for _ in range(3)]
-        if self.path.exists():
-            data = json.loads(self.path.read_text(encoding='utf-8'))
-            self.active = data.get('active_profile',1)
-            if 'profiles' in data:
-                self.profiles = [check_rows(p['mappings']) for p in data['profiles']]
+
+    def get_backend(self):
+        if self.backend is None:
+            import pyautogui
+            self.backend = pyautogui
+        self.backend.FAILSAFE = True
+        return self.backend
+
+    # keep the key down, restart its timer if it gets triggered again
+    def hold(self,key,ms):
+        with self.lock:
+            old = self.held.get(key)
+            if old:
+                old.cancel()
             else:
-                # older config only had one profile
-                rows = check_rows(data['mappings'])
-                self.profiles=[deepcopy(rows) for _ in range(3)]
-        if self.active not in (1,2,3) or len(self.profiles)!=3:
-            raise ValidationError('Invalid saved profiles')
-        self.write()
+                self.get_backend().keyDown(key,_pause=False)
+            timer = Timer(ms/1000,lambda: self.release(key,timer))
+            timer.daemon=True
+            self.held[key] = timer
+            timer.start()
 
-    # current profile
-    def current(self):
+    def key_up(self,key):
+        p = self.get_backend()
+        old=p.FAILSAFE
+        try:
+            p.FAILSAFE = False  # release the key even if the cursor is in the corner
+            p.keyUp(key,_pause=False)
+        finally:
+            p.FAILSAFE=old
+
+    def release(self,key,timer=None):
         with self.lock:
-            return {'enabled':self.enabled,'active_profile':self.active,
-                    'mappings':deepcopy(self.profiles[self.active-1])}
-
-    # write config file
-    def write(self):
-        self.path.parent.mkdir(parents=True,exist_ok=True)
-        data = {'enabled':self.enabled,'active_profile':self.active,
-              'profiles':[{'mappings':p} for p in self.profiles]}
-        temp = self.path.with_suffix('.tmp')
-        temp.write_text(json.dumps(data,indent=2)+'\n',encoding='utf-8')
-        temp.replace(self.path)
-
-    # save current mappings
-    def save(self,data):
-        if not isinstance(data,dict) or type(data.get('enabled')) is not bool:
-            raise ValidationError('Invalid settings')
-        rows=check_rows(data.get('mappings'))
-        with self.lock:
-            if data.get('active_profile') != self.active:
-                raise ValidationError('Switch profile first')
-            self.profiles[self.active-1]=rows
-            self.enabled = data['enabled']
-            self.write()
-            return self.current()
-    # change profile
-    def switch(self,number):
-        if type(number) is not int or number not in (1,2,3):
-            raise ValidationError('Profile must be 1, 2 or 3')
-        with self.lock:
-            self.active=number
-            self.write()
-            return self.current()
-
-
-
-# run a gesture or test it manually
-class GestureHandler:
-    def __init__(self,settings,controller):
-        self.settings = settings
-        self.controller=controller
-        self.lock = RLock()
-        self.pending=None
-        self.timer=None
-        self.test_result = None
-        self.test_id = 0
-
-    def run(self,gesture):
-        if not isinstance(gesture,str) or not gesture.strip():
-            raise ValidationError('Enter a gesture')
-        gesture = gesture.strip()
-        config = self.settings.current()
-        matched = None
-        for row in config['mappings']:
-            if row['signal'] == gesture:
-                matched=row
-                break
-        result = {'gesture':gesture,'executed':False,'controller_enabled':config['enabled'],
-                'action':describe_action(matched['action']) if matched else None}
-
-        if not matched:
-            result.update(status='no_mapping',message='No mapping found')
-        elif not config['enabled']:
-            result.update(status='disabled',message='Control disabled')
-        elif not matched['enabled']:
-            result.update(status='mapping_disabled',message='Mapping disabled')
-        else:
-            try:
-                self.controller.execute(matched['action'])
-                result.update(status='executed',executed=True,message='Executed')
-            except Exception as e:
-                self.settings.enabled = False
-                result.update(status='error',message=str(e),controller_enabled=False)
-                self.controller.release_all()
-        return result
-
-    # optional delay for the test button
-    def launch(self,gesture,delay_ms=0):
-        if not isinstance(gesture,str) or not gesture.strip():
-            raise ValidationError('Enter a gesture')
-        if type(delay_ms) is not int or not 0<=delay_ms<=30000:
-            raise ValidationError('Delay must be 0 to 30 seconds')
-        with self.lock:
-            if self.pending:
-                raise ValidationError('Cancel the waiting test first')
-            self.test_id += 1
-            test_id=self.test_id
-            if delay_ms==0:
-                self.test_result = self.run(gesture)
-                self.test_result['test_id']=test_id
-                return self.test_result
-
-            when = datetime.now(timezone.utc)+timedelta(milliseconds=delay_ms)
-            self.pending={'test_id':test_id,'gesture':gesture,'status':'scheduled',
-                          'delay_ms':delay_ms,'scheduled_for':when.isoformat()}
-            self.timer = Timer(delay_ms/1000,self.finish,args=(test_id,))
-            self.timer.daemon = True
-            self.timer.start()
-            return dict(self.pending)
-
-    def finish(self,test_id):
-        with self.lock:
-            if not self.pending or self.pending['test_id']!=test_id:
+            if key not in self.held:
                 return
-            gesture = self.pending['gesture']
-            self.pending=None
-            self.timer=None
-            self.test_result = self.run(gesture)
-            self.test_result['test_id']=test_id
+            if timer and self.held[key] is not timer:
+                return
+            self.held.pop(key).cancel()
+            self.key_up(key)
 
-    def cancel(self):
+    def release_all(self):
         with self.lock:
-            if not self.pending:
-                return {'status':'idle'}
-            self.timer.cancel()
-            result = {'status':'cancelled','test_id':self.pending['test_id'],'message':'Cancelled'}
-            self.pending=None
-            self.timer=None
-            self.test_result=result
-            return result
+            for key in list(self.held):
+                self.release(key)
 
-    def status(self):
-        with self.lock:
-            return {'enabled':self.settings.enabled,'pending_test':self.pending,
-                    'test_result':self.test_result}
+    def horizontal_scroll(self,amount):
+        p = self.get_backend()
+        if sys.platform != 'darwin':
+            p.hscroll(amount)
+            return
+        import Quartz
+        remaining = abs(amount)
+        while remaining:
+            p.failSafeCheck()
+            step = min(10,remaining)
+            delta=-step if amount > 0 else step
+            event = Quartz.CGEventCreateScrollWheelEvent(None,Quartz.kCGScrollEventUnitLine,2,0,delta)
+            Quartz.CGEventPost(Quartz.kCGHIDEventTap,event)
+            remaining-=step
+            time.sleep(0.05)
 
-
-# flask routes for the page
-def create_app(config_path=CONFIG,controller=None):
-    app = Flask(__name__,static_folder=None)
-    settings=Settings(config_path)
-    handler = GestureHandler(settings,controller or ActionController())
-    camera=CameraController(ROOT,handler.run)
-    app.extensions['airgesture'] = (settings,handler,camera)
-
-    # page and errors
-    @app.errorhandler(ValidationError)
-    def bad_input(error):
-        return jsonify(error=str(error)),400
-
-    # home
-    @app.get('/')
-    def home():
-        return (ROOT/'index.html').read_text(encoding='utf-8')
-
-    # mapping settings
-    @app.get('/api/config')
-    def get_config():
-        return jsonify(settings.current())
-    @app.put('/api/config')
-    def save_config():
-        data = settings.save(request.get_json(silent=True))
-        if not data['enabled']:
-            handler.cancel()
-            handler.controller.release_all()
-        return jsonify(data)
-
-    @app.post('/api/profile')
-    def change_profile():
-        data = request.get_json(silent=True) or {}
-        result = settings.switch(data.get('profile'))
-        handler.cancel()
-        handler.controller.release_all()
-        return jsonify(result)
-
-    # gestures and tests
-    @app.post('/api/gesture')
-    def gesture():
-        return jsonify(handler.run((request.get_json(silent=True) or {}).get('gesture')))
-
-    @app.post('/api/test')
-    def test():
-        data = request.get_json(silent=True) or {}
-        return jsonify(handler.launch(data.get('gesture'),data.get('delay_ms',0)))
-    @app.delete('/api/test')
-    def cancel_test():
-        return jsonify(handler.cancel())
-
-    @app.get('/api/status')
-    def get_status():
-        return jsonify({**handler.status(),'camera':camera.snapshot()})
-
-    # camera buttons
-    @app.post('/api/camera')
-    def start_camera():
-        return jsonify(camera.start())
-    @app.delete('/api/camera')
-    def stop_camera():
-        result=camera.stop()
-        handler.controller.release_all()
-        return jsonify(result)
-    @app.post('/api/camera/view')
-    def camera_view():
-        data = request.get_json(silent=True) or {}
-        return jsonify(camera.set_view(data.get('mode')))
-    return app
-
-# main
-if __name__=='__main__':
-    parser=argparse.ArgumentParser()
-    parser.add_argument('--port',type=int,default=5050)
-    args=parser.parse_args()
-    app=create_app()
-    settings,handler,camera=app.extensions['airgesture']
-    try:
-        app.run(host='127.0.0.1',port=args.port,threaded=True,use_reloader=False)
-    finally:
-        camera.stop()
-        handler.cancel()
-        handler.controller.release_all()
+    def execute(self,action):
+        p = self.get_backend()
+        kind = action['type']
+        value=action['value']
+        if kind == 'key':
+            key,ms = key_and_time(value)
+            if ms:
+                self.hold(key,ms)
+            elif key in self.held:
+                p.keyDown(key,_pause=False)
+            else:
+                p.press(key)
+        elif kind == 'hotkey':
+            if any(key in self.held for key in value):
+                pressed = []
+                try:
+                    for key in value:
+                        p.keyDown(key,_pause=False)
+                        pressed.append(key)
+                finally:
+                    for key in reversed(pressed):
+                        if key not in self.held:
+                            self.key_up(key)
+            else:
+                p.hotkey(*value, interval=0.05)
+        elif kind=='click':
+            p.click(button=value)
+        elif kind=='double_click':
+            p.doubleClick(button=value,interval=0.12)
+        elif kind=='scroll':
+            p.scroll(value)
+        elif kind=='hscroll':
+            self.horizontal_scroll(value)
