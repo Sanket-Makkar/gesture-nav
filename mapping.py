@@ -1,8 +1,26 @@
+# Load the tools used by this app.
+import argparse
+import hmac
+import json
+import os
+import re
+import secrets
 import string
+import subprocess
 import sys
+import tempfile
 import time
-from threading import Condition, RLock, Thread
+from collections import deque
+from copy import deepcopy
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from threading import Condition, RLock, Thread, Timer
 
+from flask import Flask, g, jsonify, render_template_string, request
+from werkzeug.exceptions import HTTPException
+
+
+# Keep the input error and the field that caused it.
 class ValidationError(ValueError):
 
     def __init__(self, message, field=''):
@@ -14,11 +32,21 @@ class ActionError(RuntimeError):
 
 class FailSafeTriggered(ActionError):
     pass
-KEYS = set(string.ascii_lowercase + string.digits + "`-=[]\\;',./") | {'left', 'right', 'up', 'down', 'enter', 'space', 'tab', 'esc', 'backspace', 'delete', 'home', 'end', 'pageup', 'pagedown', 'command', 'shift', 'ctrl', 'alt', 'capslock'} | {f'f{i}' for i in range(1, 21)}
+
+
+# List the keys and actions we allow.
+KEYS = (
+    set(string.ascii_lowercase + string.digits + "`-=[]\\;',./")
+    | {'left', 'right', 'up', 'down', 'enter', 'space', 'tab', 'esc',
+       'backspace', 'delete', 'home', 'end', 'pageup', 'pagedown',
+       'command', 'shift', 'ctrl', 'alt', 'capslock'}
+    | {f'f{i}' for i in range(1, 21)}
+)
 MODIFIERS = {'command', 'shift', 'ctrl', 'alt'}
 ALIASES = {'cmd': 'command', 'option': 'alt', 'control': 'ctrl', 'return': 'enter', 'escape': 'esc', 'spacebar': 'space'}
 ACTION_TYPES = {'key', 'hotkey', 'click', 'double_click', 'scroll', 'hscroll'}
 
+# Check and clean one key name.
 def normalize_key(value, field):
     if not isinstance(value, str):
         raise ValidationError('Enter a keyboard key.', field)
@@ -28,6 +56,7 @@ def normalize_key(value, field):
         raise ValidationError(f'Unsupported key: {value!r}.', field)
     return key
 
+# Read a key and its hold time.
 def parse_key_press(value, field='action.value'):
     if not isinstance(value, str):
         raise ValidationError('Enter a key, optionally followed by a duration, e.g. up + 3000.', field)
@@ -44,10 +73,11 @@ def parse_key_press(value, field='action.value'):
         raise ValidationError('Hold duration must be a whole number from 1 to 30000 ms.', field)
     return key, int(digits)
 
+# Check the parts of one action.
 def validate_action(action, field='action'):
     if not isinstance(action, dict) or set(action) != {'type', 'value'}:
         raise ValidationError('An action needs a type and value.', field)
-    kind, value = (action['type'], action['value'])
+    kind, value = action['type'], action['value']
     value_field = f'{field}.value'
     if not isinstance(kind, str) or kind not in ACTION_TYPES:
         raise ValidationError('Choose a supported action.', f'{field}.type')
@@ -58,7 +88,7 @@ def validate_action(action, field='action'):
         if not isinstance(value, list) or not 2 <= len(value) <= 5:
             raise ValidationError('Use a shortcut such as command+shift+s.', value_field)
         value = [normalize_key(key, value_field) for key in value]
-        if len(set(value)) != len(value) or value[-1] in MODIFIERS or any((key not in MODIFIERS for key in value[:-1])):
+        if len(set(value)) != len(value) or value[-1] in MODIFIERS or any(key not in MODIFIERS for key in value[:-1]):
             raise ValidationError('Use modifiers followed by one key, e.g. command+c.', value_field)
     elif kind in {'click', 'double_click'}:
         if not isinstance(value, str) or value not in {'left', 'right', 'middle'}:
@@ -67,14 +97,15 @@ def validate_action(action, field='action'):
         raise ValidationError('Scroll must be a whole number from −100 to 100, excluding 0.', value_field)
     return {'type': kind, 'value': value}
 
+# Make a short name for an action.
 def describe_action(action):
-    kind, value = (action['type'], action['value'])
+    kind, value = action['type'], action['value']
     labels = {'key': 'Key press', 'hotkey': 'Shortcut', 'click': 'Click', 'double_click': 'Double click', 'scroll': 'Scroll', 'hscroll': 'Scroll'}
     if kind == 'key':
         key, duration = parse_key_press(value)
         value = key.title() if duration is None else f'{key.title()} ({duration} ms)'
     elif kind == 'hotkey':
-        value = ' + '.join((key.title() for key in value))
+        value = ' + '.join(key.title() for key in value)
     elif kind == 'scroll':
         value = f"{('Up' if value > 0 else 'Down')} {abs(value)}"
     elif kind == 'hscroll':
@@ -83,6 +114,7 @@ def describe_action(action):
         value = value.title()
     return f'{labels[kind]} · {value}'
 
+# Press keys, click, and scroll.
 class ActionController:
 
     def __init__(self, backend=None, *, clock=time.monotonic):
@@ -93,6 +125,7 @@ class ActionController:
         self._worker = None
         self.on_error = None
 
+    # Load the tool that controls the mouse and keys.
     def _get_backend(self):
         if self._backend is None:
             if sys.platform == 'darwin':
@@ -111,6 +144,7 @@ class ActionController:
         self._backend.PAUSE = 0.1
         return self._backend
 
+    # Run the action picked for this gesture.
     def execute(self, action):
         action = validate_action(action)
         with self._condition:
@@ -147,6 +181,7 @@ class ActionController:
             except Exception as exc:
                 raise ActionError('Action failed. Check macOS Accessibility permission.') from exc
 
+    # Hold a key until its end time.
     def _start_hold(self, backend, key, duration_ms):
         deadline = self._clock() + duration_ms / 1000
         if key in self._held:
@@ -169,17 +204,23 @@ class ActionController:
                 raise
         self._condition.notify_all()
 
-    def _release_key_locked(self, key):
-        backend = self._backend
+    # Lift a key even when the mouse is in a stop corner.
+    def _key_up(self, backend, key):
         failsafe = backend.FAILSAFE
         try:
-            # The corner fail-safe must never prevent releasing a key.
             backend.FAILSAFE = False
             backend.keyUp(key, _pause=False)
         finally:
             backend.FAILSAFE = failsafe
+
+    # Lift one held key and remove it from the list.
+    def _release_key_locked(self, key):
+        try:
+            self._key_up(self._backend, key)
+        finally:
             self._held.pop(key, None)
 
+    # Go through the held keys and lift each one.
     def _release_all_locked(self):
         error = None
         for key in list(self._held):
@@ -191,6 +232,7 @@ class ActionController:
         if error is not None:
             raise error
 
+    # Stop all key holds and report any error.
     def release_all(self):
         error = None
         with self._condition:
@@ -201,6 +243,7 @@ class ActionController:
         if error is not None and self.on_error is not None:
             self.on_error(error)
 
+    # Lift keys on time and report errors outside the lock.
     def _release_loop(self):
         error = None
         while True:
@@ -228,10 +271,10 @@ class ActionController:
                 if self._held:
                     wait = max(0, min(self._held.values()) - self._clock())
                     self._condition.wait(timeout=min(wait, 0.05))
-        # The handler takes its configuration lock, so notify outside this lock.
         if self.on_error is not None:
             self.on_error(error)
 
+    # Run a shortcut while other keys stay held.
     def _hotkey_with_held_keys(self, backend, keys):
         pressed = []
         try:
@@ -242,13 +285,9 @@ class ActionController:
         finally:
             for key in reversed(pressed):
                 if key not in self._held:
-                    failsafe = backend.FAILSAFE
-                    try:
-                        backend.FAILSAFE = False
-                        backend.keyUp(key, _pause=False)
-                    finally:
-                        backend.FAILSAFE = failsafe
+                    self._key_up(backend, key)
 
+    # Move the page left or right.
     @staticmethod
     def _horizontal_scroll(backend, amount):
         if sys.platform != 'darwin':
@@ -267,14 +306,17 @@ class ActionController:
             remaining -= step
             time.sleep(backend.PAUSE)
 
-from copy import deepcopy
-import json
-import os
-from pathlib import Path
-import tempfile
-from threading import RLock
-DEFAULT_CONFIG = {'enabled': False, 'mappings': [{'signal': 'Swipe Left', 'action': {'type': 'key', 'value': 'left'}, 'enabled': True}, {'signal': 'Swipe Right', 'action': {'type': 'key', 'value': 'right'}, 'enabled': True}, {'signal': 'Grab', 'action': {'type': 'click', 'value': 'left'}, 'enabled': True}]}
+# Use these rows when no settings file is saved.
+DEFAULT_CONFIG = {
+    'enabled': False,
+    'mappings': [
+        {'signal': 'Swipe Left', 'action': {'type': 'key', 'value': 'left'}, 'enabled': True},
+        {'signal': 'Swipe Right', 'action': {'type': 'key', 'value': 'right'}, 'enabled': True},
+        {'signal': 'Grab', 'action': {'type': 'click', 'value': 'left'}, 'enabled': True},
+    ],
+}
 
+# Check the gesture name.
 def validate_signal(value, field='gesture'):
     if not isinstance(value, str) or not value.strip() or len(value.strip()) > 100:
         raise ValidationError('Enter a signal between 1 and 100 characters.', field)
@@ -283,6 +325,15 @@ def validate_signal(value, field='gesture'):
         raise ValidationError('Signals cannot contain control characters.', field)
     return value
 
+# Find the row with this gesture name.
+def find_mapping(mappings, gesture):
+    for row in mappings:
+        if row['signal'] == gesture:
+            return row
+    return None
+
+
+# Check all rows and keep the clean settings.
 def validate_config(data):
     if not isinstance(data, dict):
         raise ValidationError('Configuration must be a JSON object.')
@@ -313,8 +364,10 @@ def validate_config(data):
                       'enabled': mapping['enabled']})
     return {'enabled': data['enabled'], 'active_profile': active, 'mappings': clean}
 
+# Keep three profiles and save them to a file.
 class MappingManager:
 
+    # Read saved profiles and start with control off.
     def __init__(self, path):
         self.path = Path(path)
         self.lock = RLock()
@@ -348,6 +401,7 @@ class MappingManager:
                         'mappings': deepcopy(self._profiles[active - 1])}
         self._write(self._config)
 
+    # Write new settings, then replace the old file.
     def _write(self, config):
         profiles = deepcopy(self._profiles)
         profiles[config['active_profile'] - 1] = deepcopy(config['mappings'])
@@ -368,10 +422,20 @@ class MappingManager:
             if name and os.path.exists(name):
                 os.unlink(name)
 
+    # Return a copy of the current settings.
     def snapshot(self):
         with self.lock:
             return deepcopy(self._config)
 
+    # Save one profile and keep its new settings.
+    def _save(self, config):
+        self._write(config)
+        self._profiles[config['active_profile'] - 1] = deepcopy(config['mappings'])
+        self._config = config
+        self.revision += 1
+        return deepcopy(config)
+
+    # Check and save edits to the current profile.
     def update(self, config):
         with self.lock:
             clean = validate_config(config)
@@ -379,12 +443,9 @@ class MappingManager:
                 clean['active_profile'] = self._config['active_profile']
             if clean['active_profile'] != self._config['active_profile']:
                 raise ValidationError('Switch profiles before editing their mappings.', 'active_profile')
-            self._write(clean)
-            self._profiles[clean['active_profile'] - 1] = deepcopy(clean['mappings'])
-            self._config = clean
-            self.revision += 1
-            return deepcopy(clean)
+            return self._save(clean)
 
+    # Pick one of the three saved profiles.
     def switch_profile(self, profile):
         if type(profile) is not int or not 1 <= profile <= 3:
             raise ValidationError('Choose Profile 1, 2, or 3.', 'profile')
@@ -393,11 +454,9 @@ class MappingManager:
                 return self.snapshot()
             clean = {'enabled': self._config['enabled'], 'active_profile': profile,
                      'mappings': deepcopy(self._profiles[profile - 1])}
-            self._write(clean)
-            self._config = clean
-            self.revision += 1
-            return deepcopy(clean)
+            return self._save(clean)
 
+    # Turn control off if a key or action fails.
     def emergency_disable(self):
         with self.lock:
             self._config['enabled'] = False
@@ -407,12 +466,8 @@ class MappingManager:
             except OSError:
                 pass
 
-from collections import deque
-from copy import deepcopy
-from datetime import datetime, timedelta, timezone
-from threading import Timer
-import time
 
+# Match gestures to actions and keep a list of results.
 class GestureHandler:
 
     def __init__(self, manager, controller):
@@ -431,6 +486,7 @@ class GestureHandler:
         if isinstance(self.controller, ActionController):
             self.controller.release_all()
 
+    # Turn control off and add the error to the list.
     def _background_error(self, error):
         with self.manager.lock:
             self.manager.emergency_disable()
@@ -441,18 +497,22 @@ class GestureHandler:
                           'status': 'failsafe' if isinstance(error, FailSafeTriggered) else 'error',
                           'message': str(error)})
 
+    # Find the mapping and run or preview its action.
     def handle_gesture(self, gesture: str, execute: bool=True):
         gesture = validate_signal(gesture)
         if type(execute) is not bool:
             raise ValidationError('Execute must be true or false.', 'execute')
         with self.manager.lock:
             config = self.manager.snapshot()
-            mapping = next((row for row in config['mappings'] if row['signal'] == gesture), None)
+            mapping = find_mapping(config['mappings'], gesture)
             result = {'gesture': gesture, 'execute': execute, 'matched': mapping is not None,
                       'mapping': mapping, 'action': describe_action(mapping['action']) if mapping else None,
                       'executed': False, 'controller_enabled': config['enabled']}
-            reason = 'Controller disabled.' if not config['enabled'] else (
-                'Mapping disabled.' if mapping and not mapping['enabled'] else None)
+            reason = None
+            if not config['enabled']:
+                reason = 'Controller disabled.'
+            elif mapping and not mapping['enabled']:
+                reason = 'Mapping disabled.'
             if not mapping:
                 result.update(status='no_mapping', message='No mapping found.')
             elif not execute:
@@ -472,12 +532,14 @@ class GestureHandler:
                     result.update(status='error', message=str(exc))
             return self._record(result)
 
+    # Add one result to the activity list.
     def _record(self, result):
         self._sequence += 1
         result.update(id=self._sequence, timestamp=datetime.now(timezone.utc).isoformat())
         self._events.appendleft(deepcopy(result))
         return result
 
+    # Run a test now or wait for the chosen delay.
     def launch_test(self, gesture, execute=False, delay_ms=0):
         gesture = validate_signal(gesture)
         if type(execute) is not bool:
@@ -492,15 +554,25 @@ class GestureHandler:
                 self._test_result = deepcopy(result)
                 return result
             config = self.manager.snapshot()
-            mapping = next((row for row in config['mappings'] if row['signal'] == gesture), None)
+            mapping = find_mapping(config['mappings'], gesture)
             self._test_sequence += 1
-            pending = {'test_id': self._test_sequence, 'gesture': gesture, 'execute': execute, 'status': 'scheduled', 'message': 'Scheduled.', 'executed': False, 'matched': mapping is not None, 'mapping': mapping, 'action': describe_action(mapping['action']) if mapping else None, 'controller_enabled': config['enabled'], 'delay_ms': delay_ms, 'scheduled_for': (datetime.now(timezone.utc) + timedelta(milliseconds=delay_ms)).isoformat()}
+            pending = {
+                'test_id': self._test_sequence, 'gesture': gesture, 'execute': execute,
+                'status': 'scheduled', 'message': 'Scheduled.', 'executed': False,
+                'matched': mapping is not None, 'mapping': mapping,
+                'action': describe_action(mapping['action']) if mapping else None,
+                'controller_enabled': config['enabled'], 'delay_ms': delay_ms,
+                'scheduled_for': (
+                    datetime.now(timezone.utc) + timedelta(milliseconds=delay_ms)
+                ).isoformat(),
+            }
             self._pending_test = self._record(pending)
             self._test_timer = Timer(delay_ms / 1000, self._run_test, args=(pending['test_id'],))
             self._test_timer.daemon = True
             self._test_timer.start()
             return deepcopy(pending)
 
+    # Run the test when its wait time ends.
     def _run_test(self, test_id):
         with self.manager.lock:
             if not self._pending_test or self._pending_test['test_id'] != test_id:
@@ -511,6 +583,7 @@ class GestureHandler:
             result['test_id'] = test_id
             self._test_result = deepcopy(result)
 
+    # Stop a test that is still waiting.
     def cancel_test(self):
         with self.manager.lock:
             if not self._pending_test:
@@ -522,20 +595,19 @@ class GestureHandler:
             self._test_result = self._record(result)
             return deepcopy(result)
 
+    # Return the latest actions and test state.
     def activity(self):
         with self.manager.lock:
-            return {'events': deepcopy(list(self._events)), 'enabled': self.manager.snapshot()['enabled'], 'revision': self.manager.revision, 'pending_test': deepcopy(self._pending_test), 'test_result': deepcopy(self._test_result)}
+            return {
+                'events': deepcopy(list(self._events)),
+                'enabled': self.manager.snapshot()['enabled'],
+                'revision': self.manager.revision,
+                'pending_test': deepcopy(self._pending_test),
+                'test_result': deepcopy(self._test_result),
+            }
 
-from copy import deepcopy
-import json
-import os
-from pathlib import Path
-import subprocess
-import re
-import sys
-import tempfile
-from threading import RLock, Thread
 
+# Start demo.py and read its gesture events.
 class CameraController:
     def __init__(self, root, on_event):
         self.root = Path(root)
@@ -548,6 +620,7 @@ class CameraController:
         with self._lock:
             return deepcopy(self._state)
 
+    # Open the demo with its own model and camera code.
     def start(self):
         with self._lock:
             if self._process and self._process.poll() is None:
@@ -558,8 +631,6 @@ class CameraController:
             environment.setdefault('MPLCONFIGDIR', str(Path(tempfile.gettempdir()) / 'gesture-controller-cache'))
             environment['PYTHONDONTWRITEBYTECODE'] = '1'
             try:
-                # Only the local checkpoint path is configured here. All recognition
-                # functions and parameters are supplied by the unchanged demo module.
                 launch = (
                     'import sys\nfrom pathlib import Path\nimport demo\n'
                     'fallback = Path(sys.argv[1])\n'
@@ -578,6 +649,7 @@ class CameraController:
             Thread(target=self._read_worker, args=(process,), daemon=True).start()
             return self.snapshot()
 
+    # Ask the demo to use a small or normal window.
     def set_view(self, mode):
         if not isinstance(mode, str) or mode not in {'normal', 'mini'}:
             raise ValidationError('Choose normal or mini view.')
@@ -593,6 +665,7 @@ class CameraController:
             self._state.update(view_pending=True, view_error='')
             return self.snapshot()
 
+    # Read each demo line and use only its confirmed events.
     def _read_worker(self, process):
         try:
             for line in process.stdout:
@@ -627,6 +700,7 @@ class CameraController:
         finally:
             process.stdout.close()
 
+    # Ask the demo to stop, then force it if needed.
     def stop(self):
         with self._lock:
             process = self._process
@@ -650,671 +724,10 @@ class CameraController:
             process.stdin.close()
         return self.snapshot()
 
-PAGE_HTML = r'''
-<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="api-token" content="{{ api_token }}">
-  <title>Gesture Controller</title>
-  <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
-  <script src="{{ url_for('static', filename='app.js') }}" defer></script>
-</head>
-<body>
-  <main>
-    <h1>Gesture Controller</h1>
-    <div class="controls">
-      <label><input type="checkbox" id="global-toggle" disabled> Enable control</label>
-      <span id="status-text" role="status">Disabled</span>
-    </div>
-    <p id="connection-error" class="error" role="alert" hidden></p>
-
-    <section aria-labelledby="camera-title">
-      <h2 id="camera-title">Camera</h2>
-      <div class="controls">
-        <button id="camera-start" type="button" disabled>Start camera</button>
-        <button id="camera-stop" type="button" disabled>Stop camera</button>
-        <button id="camera-view" type="button" disabled>Mini view</button>
-        <span id="camera-status" role="status">Stopped</span>
-      </div>
-      <p id="camera-event" hidden></p>
-    </section>
-
-    <section aria-labelledby="mappings-title">
-      <div class="section-heading">
-        <h2 id="mappings-title">Mappings</h2>
-        <span id="save-status" role="status">Loading...</span>
-      </div>
-      <div class="controls">
-        <label>Profile <select id="profile-select" disabled><option value="1">Profile 1</option><option value="2">Profile 2</option><option value="3">Profile 3</option></select></label>
-      </div>
-      <div class="table-scroll">
-        <table class="mapping-table">
-          <thead>
-            <tr><th scope="col">Signal</th><th scope="col">Action</th><th scope="col">Enabled</th><th scope="col">Delete</th></tr>
-          </thead>
-          <tbody id="mapping-rows"></tbody>
-        </table>
-      </div>
-      <p><button id="add-mapping" type="button" disabled>Add mapping</button></p>
-      <p id="config-error" class="error" role="alert" hidden></p>
-    </section>
-
-    <section aria-labelledby="test-title">
-      <h2 id="test-title">Test</h2>
-      <div class="controls" role="group" aria-label="Test mode">
-        <label><input type="radio" name="test-mode" value="preview" checked> Preview</label>
-        <label><input type="radio" name="test-mode" value="execute"> Execute</label>
-      </div>
-      <form id="test-form">
-        <input id="test-gesture" aria-label="Gesture string" placeholder="Gesture string" list="signal-options" maxlength="100" autocomplete="off" required>
-        <label>Delay <input id="test-delay" type="number" min="0" max="30" step="0.5" value="3" aria-label="Delay in seconds" required> s</label>
-        <button id="test-button" type="submit" disabled>Launch</button>
-      </form>
-      <p id="test-result" role="status" hidden></p>
-    </section>
-
-    <section aria-labelledby="activity-title">
-      <h2 id="activity-title">Activity</h2>
-      <div class="table-scroll activity-scroll">
-        <table class="activity-table">
-          <thead><tr><th scope="col">Time</th><th scope="col">Signal</th><th scope="col">Action</th><th scope="col">Status</th></tr></thead>
-          <tbody id="activity-rows"><tr><td colspan="4">No activity</td></tr></tbody>
-        </table>
-      </div>
-    </section>
-  </main>
-  <datalist id="signal-options"></datalist>
-  <datalist id="key-options"><option value="left"><option value="right"><option value="up"><option value="down"><option value="space"><option value="enter"><option value="esc"><option value="tab"><option value="backspace"><option value="command"><option value="f1"></datalist>
-</body>
-</html>
-'''
-
-PAGE_CSS = r'''
-body {
-  margin: 20px;
-  font-family: Arial, sans-serif;
-  font-size: 16px;
-  color: #000;
-  background: #fff;
-}
-
-main { max-width: 960px; }
-h1 { font-size: 24px; }
-h2 { margin: 0; font-size: 18px; }
-section { margin-top: 24px; }
-
-button, input, select {
-  box-sizing: border-box;
-  font: inherit;
-}
-
-button, select, input:not([type="checkbox"]):not([type="radio"]) {
-  padding: 3px 5px;
-}
-
-.controls, .settings, #test-form, .action-fields, .section-heading {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-}
-
-.controls, .settings, #test-form { flex-wrap: wrap; }
-.controls, .section-heading { margin-bottom: 10px; }
-.section-heading { justify-content: space-between; }
-.settings label, #test-form label { white-space: nowrap; }
-#test-gesture { width: 280px; max-width: 100%; }
-#test-delay { width: 70px; }
-.table-scroll { overflow-x: auto; }
-
-table {
-  width: 100%;
-  border-collapse: collapse;
-  text-align: left;
-}
-
-th, td {
-  padding: 6px;
-  border: 1px solid #999;
-}
-
-.mapping-table { min-width: 680px; }
-.signal { width: 100%; min-width: 150px; }
-.action-fields { gap: 6px; }
-.action-type { width: 165px; }
-.action-parameter { width: 150px; }
-.activity-scroll { max-height: 260px; }
-.activity-table { min-width: 520px; }
-#test-result > span + span { margin-left: 8px; }
-.error { color: #b00020; }
-[aria-invalid="true"] { outline: 1px solid #b00020; }
-[hidden] { display: none !important; }'''
-
-PAGE_JS = r'''
-"use strict";
-
-const $ = (id) => document.getElementById(id);
-let token = document.querySelector('meta[name="api-token"]').content;
-let reconnectPromise = null, sessionGeneration = 0;
-const actionNames = {key: "Key press", hotkey: "Shortcut", click: "Mouse click", double_click: "Double click", scroll: "Scroll up/down", hscroll: "Scroll left/right"};
-const defaults = {key: "left", hotkey: ["command", "c"], click: "left", double_click: "left", scroll: 3, hscroll: 3};
-const modelSignals = ["No Gesture", "Swipe Left", "Swipe Right", "Open Twice", "Grab", "Swipe Up", "Swipe Down"];
-const statusNames = {preview: "Preview", executed: "Executed", disabled: "Disabled", mapping_disabled: "Mapping off", no_mapping: "No mapping", error: "Error", failsafe: "Fail-safe", scheduled: "Scheduled", cancelled: "Cancelled"};
-let committed = null, draft = null, etag = null, writeChain = Promise.resolve();
-let saveTimer = null, editVersion = 0, lastEventId = -1, conflicted = false;
-let pendingTest = null, countdownTimer = null, lastTestResultId = 0, testBusy = false;
-let cameraBusy = false;
-let viewBusy = false;
-let profileBusy = false;
-let cameraRequestError = "";
-
-function renderCamera(state) {
-  const active = ["starting", "running"].includes(state.status);
-  $("camera-start").disabled = cameraBusy || active;
-  $("camera-stop").disabled = cameraBusy || state.status === "stopped";
-  $("camera-view").disabled = cameraBusy || viewBusy || !!state.view_pending || state.status !== "running";
-  $("camera-view").textContent = state.view === "mini" ? "Normal view" : "Mini view";
-  $("camera-view").dataset.mode = state.view || "normal";
-  $("camera-status").textContent = cameraRequestError || state.view_error || state.message;
-  $("camera-status").classList.toggle("error", !!cameraRequestError || !!state.view_error || state.status === "error");
-  $("camera-event").hidden = !state.last_event;
-  $("camera-event").textContent = state.last_event ? `${state.last_event} — ${state.last_action.message}` : "";
-}
-
-async function controlCamera(start) {
-  cameraBusy = true;
-  cameraRequestError = "";
-  $("camera-start").disabled = $("camera-stop").disabled = $("camera-view").disabled = true;
-  try {
-    const options = start ? {method: "POST", body: JSON.stringify({})} : {method: "DELETE"};
-    const {data} = await api("/api/camera", options);
-    cameraBusy = false;
-    renderCamera(data);
-  } catch (error) {
-    cameraBusy = false;
-    cameraRequestError = error.message;
-    $("camera-start").disabled = false;
-    $("camera-stop").disabled = false;
-    $("camera-status").textContent = error.message;
-    $("camera-status").classList.add("error");
-  }
-}
-
-$("camera-view").addEventListener("click", async () => {
-  if (viewBusy) return;
-  viewBusy = true;
-  cameraRequestError = "";
-  $("camera-view").disabled = true;
-  try {
-    const mode = $("camera-view").dataset.mode === "mini" ? "normal" : "mini";
-    const {data} = await api("/api/camera/view", {method: "POST", body: JSON.stringify({mode})});
-    viewBusy = false;
-    renderCamera(data);
-  } catch (error) {
-    cameraRequestError = error.message;
-    $("camera-status").textContent = error.message;
-    $("camera-status").classList.add("error");
-  } finally {viewBusy = false;}
-});
-
-$("camera-start").addEventListener("click", () => controlCamera(true));
-$("camera-stop").addEventListener("click", () => controlCamera(false));
-
-function element(tag, className, content) {
-  const node = document.createElement(tag);
-  if (className) node.className = className;
-  if (content !== undefined) node.textContent = content;
-  return node;
-}
-
-function sessionChangedError() {
-  const error = new Error("Server restarted. Please try again.");
-  error.code = "server_restarted";
-  return error;
-}
-
-async function reconnectSession() {
-  if (reconnectPromise) return reconnectPromise;
-  reconnectPromise = (async () => {
-    // The same-origin page supplies a fresh token; origin and token checks stay enabled.
-    const page = await fetch("/", {cache: "no-store"});
-    if (!page.ok) throw new Error("Could not reconnect. Reload the page.");
-    const html = new DOMParser().parseFromString(await page.text(), "text/html");
-    const freshToken = html.querySelector('meta[name="api-token"]')?.content;
-    if (!freshToken || freshToken === token) throw new Error("Could not reconnect. Reload the page.");
-    const response = await fetch("/api/config", {cache: "no-store", headers: {"X-API-Token": freshToken}});
-    if (!response.ok) throw new Error("Could not reconnect. Reload the page.");
-    const config = await response.json();
-    const localEdits = committed && draft && JSON.stringify({...draft, enabled: committed.enabled}) !== JSON.stringify(committed);
-    clearTimeout(saveTimer);
-    token = freshToken;
-    sessionGeneration += 1;
-    committed = config;
-    etag = response.headers.get("ETag");
-    conflicted = false;
-    lastEventId = -1;
-    lastTestResultId = 0;
-    setPendingTest(null);
-    $("test-result").hidden = true;
-    cameraRequestError = "";
-    if (localEdits) {
-      draft.enabled = config.enabled;
-      setEnabled(config.enabled);
-      saveState("Unsaved");
-    } else {
-      draft = structuredClone(config);
-      renderConfig();
-      configError(null);
-      saveState("Saved");
-    }
-  })();
-  try {await reconnectPromise;} finally {reconnectPromise = null;}
-}
-
-async function api(path, options = {}, retry = true) {
-  if (reconnectPromise) await reconnectPromise;
-  const generation = sessionGeneration;
-  const requestToken = token;
-  const readOnly = !options.method || options.method.toUpperCase() === "GET";
-  const response = await fetch(path, {cache: "no-store", ...options, headers: {
-    "X-API-Token": token, ...(options.body ? {"Content-Type": "application/json"} : {}), ...options.headers
-  }});
-  const data = await response.json();
-  if (response.status === 403 && data.code === "invalid_token" && retry) {
-    if (requestToken === token) await reconnectSession();
-    else if (reconnectPromise) await reconnectPromise;
-    // Never replay an action or configuration write across server sessions.
-    if (readOnly) return api(path, options, false);
-    throw sessionChangedError();
-  }
-  if (generation !== sessionGeneration) {
-    if (readOnly && retry) return api(path, options, false);
-    throw sessionChangedError();
-  }
-  if (!response.ok) {
-    const error = new Error(data.error || "Request failed.");
-    error.field = data.field;
-    error.status = response.status;
-    error.code = data.code;
-    throw error;
-  }
-  return {data, etag: response.headers.get("ETag")};
-}
-
-function queueWrite(operation) {
-  const generation = sessionGeneration;
-  const job = writeChain.then(() => {
-    if (generation !== sessionGeneration) throw sessionChangedError();
-    return operation();
-  });
-  writeChain = job.catch(() => {});
-  return job;
-}
-
-function saveState(text, failed = false) {
-  $("save-status").textContent = text;
-  $("save-status").classList.toggle("error", failed);
-}
-
-function configError(error) {
-  document.querySelectorAll('[aria-invalid="true"]').forEach((node) => node.removeAttribute("aria-invalid"));
-  $("config-error").hidden = !error;
-  $("config-error").textContent = error?.message || "";
-  if (!error) return;
-  saveState("Not saved", true);
-  const match = /^mappings\.(\d+)\.(signal|action|enabled)/.exec(error.field || "");
-  const row = match ? $("mapping-rows").children[Number(match[1])] : null;
-  const control = row ? row.querySelector(match[2] === "signal" ? ".signal" : match[2] === "enabled" ? ".mapping-enabled" : ".action-parameter") :
-    null;
-  control?.setAttribute("aria-invalid", "true");
-  if (error.status === 409) conflicted = true;
-}
-
-function setEnabled(enabled) {
-  $("global-toggle").checked = enabled;
-  $("status-text").textContent = enabled ? "Active" : "Disabled";
-}
-
-function updateSignals() {
-  const signals = new Set([...modelSignals, ...draft.mappings.map((row) => row.signal.trim()).filter(Boolean)]);
-  $("signal-options").replaceChildren(...[...signals].map((value) => {
-    const option = element("option"); option.value = value; return option;
-  }));
-  $("add-mapping").disabled = draft.mappings.length >= 100;
-}
-
-function changed() {
-  editVersion += 1;
-  clearTimeout(saveTimer);
-  saveState("Unsaved");
-  updateSignals();
-  saveTimer = setTimeout(() => saveDraft().catch(configError), 500);
-}
-
-async function persist(config) {
-  if (conflicted) throw new Error("Configuration changed elsewhere. Reload to continue.");
-  const response = await api("/api/config", {method: "PUT", headers: {"If-Match": etag}, body: JSON.stringify(config)});
-  committed = response.data;
-  etag = response.etag;
-  setEnabled(committed.enabled);
-  return committed;
-}
-
-function saveDraft() {
-  clearTimeout(saveTimer);
-  return queueWrite(async () => {
-    const snapshot = structuredClone(draft);
-    snapshot.enabled = committed.enabled;
-    if (JSON.stringify(snapshot) === JSON.stringify(committed)) {configError(null); saveState("Saved"); return;}
-    const version = editVersion;
-    saveState("Saving…");
-    await persist(snapshot);
-    if (version === editVersion) {configError(null); saveState("Saved");}
-  });
-}
-
-function renderRows() {
-  $("mapping-rows").replaceChildren();
-  draft.mappings.forEach((mapping, index) => {
-    const tr = element("tr");
-    const signalCell = element("td");
-    const signal = element("input", "signal");
-    signal.type = "text"; signal.value = mapping.signal; signal.maxLength = 100;
-    signal.placeholder = "Gesture string"; signal.setAttribute("aria-label", `Signal ${index + 1}`);
-    signal.autocomplete = "off";
-    signal.addEventListener("input", () => {mapping.signal = signal.value; changed();});
-    signalCell.append(signal);
-    const actionCell = element("td");
-    const fields = element("div", "action-fields");
-    const type = element("select", "action-type");
-    type.setAttribute("aria-label", `Action type ${index + 1}`);
-    for (const [value, label] of Object.entries(actionNames)) {const option = element("option", "", label); option.value = value; type.append(option);}
-    type.value = mapping.action.type;
-    function parameterControl() {
-      const isMouse = ["click", "double_click"].includes(mapping.action.type);
-      const parameter = element(isMouse ? "select" : "input", "action-parameter");
-      parameter.setAttribute("aria-label", `Action value ${index + 1}`);
-      if (isMouse) {
-        for (const value of ["left", "right", "middle"]) {const option = element("option", "", value[0].toUpperCase() + value.slice(1)); option.value = value; parameter.append(option);}
-      } else if (["scroll", "hscroll"].includes(mapping.action.type)) {
-        parameter.type = "number"; parameter.min = -100; parameter.max = 100; parameter.step = 1;
-        parameter.title = mapping.action.type === "hscroll" ? "Positive: right. Negative: left." : "Positive: up. Negative: down.";
-      } else {
-        parameter.type = "text"; parameter.autocomplete = "off"; parameter.maxLength = 80;
-        parameter.placeholder = mapping.action.type === "hotkey" ? "command+c" : "up + 3000";
-        if (mapping.action.type === "key") parameter.title = "Optional hold duration in milliseconds, e.g. up + 3000.";
-        if (mapping.action.type === "key") parameter.setAttribute("list", "key-options");
-      }
-      parameter.value = Array.isArray(mapping.action.value) ? mapping.action.value.join("+") : mapping.action.value;
-      parameter.addEventListener(isMouse ? "change" : "input", () => {
-        mapping.action.value = mapping.action.type === "hotkey" ? parameter.value.split("+").map((part) => part.trim()) :
-          ["scroll", "hscroll"].includes(mapping.action.type) ? (parameter.value === "" ? null : Number(parameter.value)) : parameter.value;
-        changed();
-      });
-      return parameter;
-    }
-    type.addEventListener("change", () => {
-      mapping.action = {type: type.value, value: structuredClone(defaults[type.value])};
-      fields.lastElementChild.replaceWith(parameterControl()); changed();
-    });
-    fields.append(type, parameterControl()); actionCell.append(fields);
-    const enabledCell = element("td");
-    const enabled = element("input", "mapping-enabled"); enabled.type = "checkbox"; enabled.checked = mapping.enabled;
-    enabled.setAttribute("aria-label", `Enable mapping ${index + 1}`);
-    enabled.addEventListener("change", () => {mapping.enabled = enabled.checked; changed();});
-    enabledCell.append(enabled);
-    const deleteCell = element("td");
-    const remove = element("button", "", "Delete"); remove.type = "button";
-    remove.setAttribute("aria-label", `Delete mapping ${index + 1}`);
-    remove.addEventListener("click", () => {draft.mappings.splice(index, 1); renderRows(); changed();});
-    deleteCell.append(remove); tr.append(signalCell, actionCell, enabledCell, deleteCell); $("mapping-rows").append(tr);
-  });
-  updateSignals();
-}
-
-function statusLabel(status) {return element("span", "", statusNames[status] || status);}
-
-function renderTestResult(data) {
-  const result = $("test-result");
-  result.classList.toggle("error", ["error", "failsafe"].includes(data.status));
-  result.replaceChildren(statusLabel(data.status), element("span", "", data.action || data.message));
-  const detail = data.blocked_reason || (data.action && !["preview", "executed"].includes(data.status) ? data.message : "");
-  if (detail) result.append(element("span", "result-detail", detail));
-  result.hidden = false;
-  if (data.id) lastTestResultId = Math.max(lastTestResultId, data.id);
-}
-
-function renderCountdown() {
-  if (!pendingTest) return;
-  const seconds = Math.max(0, Math.ceil((Date.parse(pendingTest.scheduled_for) - Date.now()) / 1000));
-  const text = seconds ? `Launch in ${seconds} s` : "Launching…";
-  const detail = $("test-result").querySelector(".result-detail");
-  if (detail && detail.textContent !== text) detail.textContent = text;
-}
-
-function setPendingTest(pending) {
-  const changed = pending?.test_id !== pendingTest?.test_id;
-  pendingTest = pending;
-  $("test-button").type = pending ? "button" : "submit";
-  $("test-button").replaceChildren(document.createTextNode(pending ? "Cancel" : "Launch"));
-  $("test-button").disabled = testBusy || profileBusy;
-  $("test-gesture").disabled = $("test-delay").disabled = !!pending;
-  document.querySelectorAll('input[name="test-mode"]').forEach((input) => {input.disabled = !!pending;});
-  if (pending && changed) {
-    $("test-gesture").value = pending.gesture;
-    $("test-delay").value = pending.delay_ms / 1000;
-    document.querySelectorAll('input[name="test-mode"]').forEach((input) => {
-      input.checked = input.value === (pending.execute ? "execute" : "preview");
-    });
-    clearInterval(countdownTimer);
-    $("test-result").classList.remove("error");
-    $("test-result").replaceChildren(statusLabel("scheduled"), element("span", "", pending.action || pending.gesture), element("span", "result-detail"));
-    $("test-result").hidden = false;
-    renderCountdown();
-    countdownTimer = setInterval(renderCountdown, 250);
-  } else if (!pending) {
-    clearInterval(countdownTimer); countdownTimer = null;
-  }
-}
-
-function syncTestState(data) {
-  // An older activity response must not clear a launch just acknowledged by POST.
-  if (pendingTest && (data.events[0]?.id || 0) < pendingTest.id) return;
-  if (data.pending_test) {
-    setPendingTest(data.pending_test);
-  } else {
-    setPendingTest(null);
-    if (data.test_result && data.test_result.id > lastTestResultId) renderTestResult(data.test_result);
-  }
-}
-
-function renderActivity(events) {
-  const latest = events[0]?.id || 0;
-  if (latest === lastEventId) return;
-  lastEventId = latest;
-  if (!events.length) {
-    const row = element("tr");
-    const cell = element("td", "", "No activity");
-    cell.colSpan = 4;
-    row.append(cell);
-    $("activity-rows").replaceChildren(row);
-    return;
-  }
-  $("activity-rows").replaceChildren(...events.map((event) => {
-    const row = element("tr");
-    const time = element("td", "", new Date(event.timestamp).toLocaleTimeString([], {hour12: false}));
-    time.title = new Date(event.timestamp).toLocaleString();
-    const status = element("td"); const label = statusLabel(event.status); label.title = event.message; status.append(label);
-    row.append(time, element("td", "", event.gesture), element("td", "", event.action || "—"), status);
-    return row;
-  }));
-}
-
-async function refreshActivity() {
-  try {
-    const {data} = await api("/api/activity");
-    renderActivity(data.events);
-    syncTestState(data);
-    if (data.camera) renderCamera(data.camera);
-    $("connection-error").hidden = true;
-    if (committed) {
-      // Polling reflects emergency stops without writing an older enabled state back.
-      if (data.revision >= Number(etag.replaceAll('"', '')) && !$("global-toggle").disabled) {
-        if (!data.enabled) committed.enabled = false;
-        setEnabled(data.enabled);
-      }
-      if (`"${data.revision}"` !== etag && !$("global-toggle").disabled && $("save-status").textContent === "Saved") {
-        await queueWrite(async () => {
-          if ($("save-status").textContent !== "Saved") return;
-          const version = editVersion;
-          const latest = await api("/api/config");
-          if (version !== editVersion || $("save-status").textContent !== "Saved") return;
-          committed = latest.data; etag = latest.etag; draft = structuredClone(committed);
-          renderConfig();
-        });
-      }
-    }
-  } catch (error) {
-    $("connection-error").textContent = error.status === 403 ? error.message : "Connection lost. Check that the app is running.";
-    $("connection-error").hidden = false;
-    $("status-text").textContent = "Offline";
-  }
-}
-
-function renderConfig() {
-  $("profile-select").value = String(draft.active_profile || 1);
-  setEnabled(committed.enabled);
-  renderRows();
-}
-
-$("add-mapping").addEventListener("click", () => {
-  draft.mappings.push({signal: "", action: {type: "key", value: "left"}, enabled: true});
-  renderRows(); changed(); $("mapping-rows").lastElementChild.querySelector("input").focus();
-});
-
-$("profile-select").addEventListener("change", async () => {
-  const profile = Number($("profile-select").value);
-  const previous = committed.active_profile || 1;
-  if (profile === previous) return;
-  if (profileBusy || testBusy || $("global-toggle").disabled) {
-    $("profile-select").value = String(previous);
-    return;
-  }
-  profileBusy = true;
-  $("profile-select").disabled = $("global-toggle").disabled = $("test-button").disabled = true;
-  $("add-mapping").disabled = true;
-  $("mapping-rows").querySelectorAll("input, select, button").forEach((control) => {control.disabled = true;});
-  try {
-    await saveDraft();
-    await queueWrite(async () => {
-      const response = await api("/api/profile", {method: "POST", headers: {"If-Match": etag},
-        body: JSON.stringify({profile})});
-      committed = response.data;
-      etag = response.etag;
-      draft = structuredClone(committed);
-      renderConfig();
-      $("test-result").hidden = true;
-      configError(null);
-      saveState("Saved");
-    });
-    await refreshActivity();
-  } catch (error) {
-    $("profile-select").value = String(committed.active_profile || previous);
-    configError(error);
-  } finally {
-    profileBusy = false;
-    $("profile-select").disabled = $("global-toggle").disabled = false;
-    $("test-button").disabled = testBusy || profileBusy;
-    $("mapping-rows").querySelectorAll("input, select, button").forEach((control) => {control.disabled = false;});
-    updateSignals();
-  }
-});
-
-$("global-toggle").addEventListener("change", async () => {
-  const enabled = $("global-toggle").checked;
-  $("global-toggle").disabled = true;
-  try {
-    if (enabled) await saveDraft();
-    await queueWrite(async () => {
-      // OFF must work even when an unfinished row is invalid.
-      if (!enabled) {
-        const latest = await api("/api/config"); committed = latest.data; etag = latest.etag; conflicted = false;
-      }
-      await persist({...committed, enabled});
-    });
-  } catch (error) {configError(error); setEnabled(committed.enabled);}
-  finally {$("global-toggle").disabled = false;}
-});
-
-$("test-form").addEventListener("submit", async (event) => {
-  event.preventDefault();
-  const gesture = $("test-gesture").value.trim();
-  if (!gesture || pendingTest || testBusy || profileBusy) return;
-  const delayMs = Math.round(Number($("test-delay").value) * 1000);
-  const execute = document.querySelector('input[name="test-mode"]:checked').value === "execute";
-  testBusy = true;
-  $("test-button").disabled = true;
-  try {
-    await saveDraft();
-    const {data} = await api("/api/test", {method: "POST", body: JSON.stringify({gesture, execute, delay_ms: delayMs})});
-    if (data.status === "scheduled") setPendingTest(data);
-    else renderTestResult(data);
-    if (!data.controller_enabled) {committed.enabled = false; setEnabled(false);}
-    await refreshActivity();
-  } catch (error) {
-    if ((error.field && error.field !== "delay_ms") || error.status === 409) configError(error);
-    $("test-result").classList.add("error"); $("test-result").textContent = error.message; $("test-result").hidden = false;
-  } finally {testBusy = false; $("test-button").disabled = false;}
-});
-
-$("test-button").addEventListener("click", async (event) => {
-  if (!pendingTest || testBusy || profileBusy) return;
-  event.preventDefault();
-  testBusy = true; $("test-button").disabled = true;
-  try {
-    const {data} = await api("/api/test", {method: "DELETE"});
-    setPendingTest(null);
-    if (data.status !== "idle") renderTestResult(data);
-    await refreshActivity();
-  } catch (error) {
-    $("connection-error").textContent = `Could not cancel: ${error.message}`;
-    $("connection-error").hidden = false;
-  } finally {testBusy = false; $("test-button").disabled = false;}
-});
-
-window.addEventListener("beforeunload", (event) => {
-  if (["Unsaved", "Saving…", "Not saved"].includes($("save-status").textContent)) {event.preventDefault(); event.returnValue = "";}
-});
-
-async function start() {
-  try {
-    const response = await api("/api/config");
-    committed = response.data; draft = structuredClone(committed); etag = response.etag;
-    renderConfig(); saveState("Saved");
-    for (const id of ["global-toggle", "add-mapping", "test-button", "profile-select"]) $(id).disabled = false;
-    await refreshActivity();
-    const poll = async () => {await refreshActivity(); setTimeout(poll, 1000);};
-    setTimeout(poll, 1000);
-  } catch (error) {
-    $("connection-error").textContent = error.message; $("connection-error").hidden = false; saveState("Unavailable", true);
-  }
-}
-start();
-'''
-
-
-import argparse
-import hmac
-import os
-from pathlib import Path
-import secrets
-import tempfile
-from flask import Flask, jsonify, render_template_string, request, Response, abort
-from werkzeug.exceptions import HTTPException
+# Find files next to this Python file.
 BASE_DIR = Path(__file__).resolve().parent
 
+# Set up the local web page and its API.
 def create_app(config_path=None, controller=None, token=None, port=5050):
     app = Flask(__name__, static_folder=None)
     app.config.update(MAX_CONTENT_LENGTH=64 * 1024)
@@ -1326,6 +739,7 @@ def create_app(config_path=None, controller=None, token=None, port=5050):
     camera = CameraController(BASE_DIR, handler.handle_gesture)
     app.extensions.update(mapping_manager=manager, gesture_handler=handler, api_token=api_token, camera_controller=camera)
 
+    # Allow only this local page with the right API key.
     @app.before_request
     def protect_local_api():
         if request.host != authority:
@@ -1339,11 +753,26 @@ def create_app(config_path=None, controller=None, token=None, port=5050):
             if not hmac.compare_digest(supplied.encode(), api_token.encode()):
                 return (jsonify(error='Invalid API token. Reload the page after restarting the server.', code='invalid_token'), 403)
 
+    # Tell the browser which page code it may run.
     @app.after_request
     def security_headers(response):
-        response.headers.update({'Cache-Control': 'no-store', 'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'", 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'no-referrer', 'Cross-Origin-Resource-Policy': 'same-origin'})
+        nonce = f" 'nonce-{g.page_nonce}'" if hasattr(g, 'page_nonce') else ''
+        policy = (
+            f"default-src 'self'; script-src 'self'{nonce}; style-src 'self'{nonce}; "
+            "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; "
+            "base-uri 'none'; form-action 'self'"
+        )
+        response.headers.update({
+            'Cache-Control': 'no-store',
+            'Content-Security-Policy': policy,
+            'X-Content-Type-Options': 'nosniff',
+            'X-Frame-Options': 'DENY',
+            'Referrer-Policy': 'no-referrer',
+            'Cross-Origin-Resource-Policy': 'same-origin',
+        })
         return response
 
+    # Send simple error replies back to the page.
     @app.errorhandler(ValidationError)
     def invalid(error):
         return (jsonify(error=str(error), field=error.field), 400)
@@ -1357,18 +786,14 @@ def create_app(config_path=None, controller=None, token=None, port=5050):
         app.logger.error('Local storage error: %s', error)
         return (jsonify(error='Could not save configuration. Check folder permissions and free space.'), 500)
 
+    # Read the HTML file and add its page keys.
     @app.get('/')
     def index():
-        return render_template_string(PAGE_HTML, api_token=api_token)
+        g.page_nonce = secrets.token_urlsafe(24)
+        html = (BASE_DIR / 'index.html').read_text(encoding='utf-8')
+        return render_template_string(html, api_token=api_token, page_nonce=g.page_nonce)
 
-    @app.get('/static/<path:filename>', endpoint='static')
-    def embedded_asset(filename):
-        assets = {'app.js': (PAGE_JS, 'text/javascript'), 'style.css': (PAGE_CSS, 'text/css')}
-        if filename not in assets:
-            abort(404)
-        body, mime = assets[filename]
-        return Response(body, mimetype=mime)
-
+    # Send settings with a number that tracks each change.
     def config_response(config):
         response = jsonify(config)
         response.set_etag(str(manager.revision))
@@ -1379,6 +804,7 @@ def create_app(config_path=None, controller=None, token=None, port=5050):
         with manager.lock:
             return config_response(manager.snapshot())
 
+    # Save edits only if the page has the latest settings.
     @app.put('/api/config')
     def put_config():
         data = request.get_json()
@@ -1393,6 +819,7 @@ def create_app(config_path=None, controller=None, token=None, port=5050):
                 handler.stop_actions()
             return config_response(updated)
 
+    # Switch profiles and clear old key holds and tests.
     @app.post('/api/profile')
     def switch_profile():
         data = request.get_json()
@@ -1410,6 +837,7 @@ def create_app(config_path=None, controller=None, token=None, port=5050):
                 handler.stop_actions()
             return config_response(manager.snapshot())
 
+    # Read a gesture or test request from the page.
     def gesture_request(test=False):
         data = request.get_json()
         allowed = {'gesture', 'execute', 'delay_ms'} if test else {'gesture'}
@@ -1421,6 +849,7 @@ def create_app(config_path=None, controller=None, token=None, port=5050):
             return (jsonify(result), 202 if result['status'] == 'scheduled' else 200)
         return jsonify(handler.handle_gesture(data['gesture'], execute=execute))
 
+    # Handle gestures, tests, and the activity list.
     @app.post('/api/gesture')
     def receive_gesture():
         return gesture_request()
@@ -1437,6 +866,7 @@ def create_app(config_path=None, controller=None, token=None, port=5050):
     def activity():
         return jsonify({**handler.activity(), 'camera': camera.snapshot()})
 
+    # Let the page start, stop, and resize the camera.
     @app.get('/api/camera')
     def camera_status():
         return jsonify(camera.snapshot())
@@ -1462,6 +892,7 @@ def create_app(config_path=None, controller=None, token=None, port=5050):
         return jsonify(state)
     return app
 
+# Save the local API key in a private file.
 def write_token(path, token):
     with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, prefix='.token-', delete=False) as handle:
         temp_path = Path(handle.name)
@@ -1474,6 +905,7 @@ def write_token(path, token):
         finally:
             temp_path.unlink(missing_ok=True)
 
+# Start one local server and clean up when it stops.
 def main():
     parser = argparse.ArgumentParser(description='Gesture Controller (localhost only)')
     parser.add_argument('--port', type=int, default=5050)

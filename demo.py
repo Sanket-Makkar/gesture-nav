@@ -229,6 +229,7 @@ LINKS = [
 
 def display(frame, landmarks, scores, nav, observed, tracked, now, *, mini=False, buffer_full=True):
     h, w = frame.shape[:2]
+    frame = frame.copy()
 
     colors = {
         "DEFAULT": (100, 225, 100),
@@ -243,6 +244,8 @@ def display(frame, landmarks, scores, nav, observed, tracked, now, *, mini=False
             cv2.line(frame, pts[a], pts[b], (100, 225, 100), 2)
         for pt in pts:
             cv2.circle(frame, pt, 3, (100, 225, 100), -1)
+
+    frame = cv2.flip(frame, 1)
 
     if mini:
         scale = min(MINI_SIZE[0] / w, MINI_SIZE[1] / h)
