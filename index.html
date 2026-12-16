@@ -1,692 +1,371 @@
 <!doctype html>
 <html lang="en">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Gesture Controller</title>
-  <link rel="icon" href="data:,">
-  <style>
-body {
-  margin: 20px;
-  font-family: Arial, sans-serif;
-  font-size: 16px;
-  color: #000;
-  background: #fff;
-}
-
-
-/* page */
-main { max-width: 960px; }
-h1 { font-size: 24px; }
-h2 { margin: 0; font-size: 18px; }
-section { margin-top: 24px; }
-button, input, select {
-  box-sizing: border-box;
-  font: inherit;
-}
-
-button, select, input:not([type="checkbox"]):not([type="radio"]) {
-  padding: 3px 5px;
-}
-
-
-/* inputs n buttons */
-.controls, #test-form, .action-fields, .section-heading {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-}
-
-.controls, #test-form { flex-wrap: wrap; }
-.controls, .section-heading { margin-bottom: 10px; }
-.section-heading { justify-content: space-between; }
-#test-form label { white-space: nowrap; }
-#test-gesture { width: 280px; max-width: 100%; }
-#test-delay { width: 70px; }
-.table-scroll { overflow-x: auto; }
-
-
-/* tables */
-table {
-  width: 100%;
-  border-collapse: collapse;
-  text-align: left;
-}
-
-th, td {
-  padding: 6px;
-  border: 1px solid #999;
-}
-.mapping-table { min-width: 680px; }
-.signal { width: 100%; min-width: 150px; }
-.action-fields { gap: 6px; }
-.action-type { width: 165px; }
-.action-parameter { width: 150px; }
-#test-result > span + span { margin-left: 8px; }
-
-
-/* errors */
-.error { color: #b00020; }
-[aria-invalid="true"] { outline: 1px solid #b00020; }
-[hidden] { display: none !important; }
-  </style>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gesture Controller</title>
+<style>
+  body {font:16px Arial,sans-serif; margin:20px; color:#111}
+  main {max-width:960px}
+  h1 {font-size:24px}
+  h2 {font-size:18px; margin-bottom:10px}
+  section {margin-top:26px}
+  .controls {display:flex; align-items:center; gap:12px; flex-wrap:wrap; margin:10px 0}
+  input,select,button {font:inherit; padding:4px}
+  table {border-collapse:collapse; width:100%; min-width:650px}
+  th,td {border:1px solid #aaa; padding:7px; text-align:left}
+  .table-wrap {overflow-x:auto}
+  .signal {width:95%; box-sizing:border-box}
+  .param {width:145px}
+  .action {display:flex; gap:6px}
+  .mapping-buttons {justify-content:space-between; width:100%; box-sizing:border-box}
+  #save {margin-left:auto}
+  .error {color:#b00020}
+  .hidden {display:none}
+  #test-gesture {width:240px}
+  #test-delay {width:65px}
+</style>
 </head>
 <body>
-  <main>
-    <h1>Gesture Controller</h1>
-    <div class="controls">
-      <label><input type="checkbox" id="global-toggle" disabled> Enable control</label>
-      <span id="status-text" role="status">Disabled</span>
-    </div>
-    <p id="connection-error" class="error" role="alert" hidden></p>
+<main>
+<h1>Gesture Controller</h1>
+<label><input type="checkbox" id="enabled"> Enable control</label>
+<span id="control-status">Disabled</span>
+<p id="error" class="error"></p>
 
 
-    <!-- camera -->
-    <section aria-labelledby="camera-title">
-      <h2 id="camera-title">Camera</h2>
-      <div class="controls">
-        <button id="camera-start" type="button" disabled>Start camera</button>
-        <button id="camera-stop" type="button" disabled>Stop camera</button>
-        <button id="camera-view" type="button" disabled>Mini view</button>
-        <span id="camera-status" role="status">Stopped</span>
-      </div>
-      <p id="camera-event" hidden></p>
-    </section>
+<!-- camera -->
+<section>
+  <h2>Camera</h2>
+  <div class="controls">
+    <button id="start-camera">Start camera</button>
+    <button id="stop-camera">Stop camera</button>
+    <button id="view-camera">Mini view</button>
+    <span id="camera-status">Stopped</span>
+  </div>
+  <p id="camera-event"></p>
+</section>
 
 
-    <!-- mapping list -->
-    <section aria-labelledby="mappings-title">
-      <div class="section-heading">
-        <h2 id="mappings-title">Mappings</h2>
-        <span id="save-status" role="status">Loading...</span>
-      </div>
-      <div class="controls">
-        <label>Profile <select id="profile-select" disabled><option value="1">Profile 1</option><option value="2">Profile 2</option><option value="3">Profile 3</option></select></label>
-      </div>
-      <div class="table-scroll">
-        <table class="mapping-table">
-          <thead>
-            <tr><th scope="col">Signal</th><th scope="col">Action</th><th scope="col">Enabled</th><th scope="col">Delete</th></tr>
-          </thead>
-          <tbody id="mapping-rows"></tbody>
-        </table>
-      </div>
-      <p><button id="add-mapping" type="button" disabled>Add mapping</button></p>
-      <p id="config-error" class="error" role="alert" hidden></p>
-    </section>
+<!-- mapping settings -->
+<section>
+  <h2>Mappings</h2>
+  <div class="controls">
+    Profile
+    <select id="profile">
+      <option value="1">Profile 1</option>
+      <option value="2">Profile 2</option>
+      <option value="3">Profile 3</option>
+    </select>
+    <span id="save-status"></span>
+  </div>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>Signal</th><th>Action</th><th>Enabled</th><th>Delete</th></tr></thead>
+      <tbody id="rows"></tbody>
+    </table>
+  </div>
+  <div class="controls mapping-buttons">
+    <button id="add">Add mapping</button>
+    <button id="save">Save mappings</button>
+  </div>
+</section>
 
 
-    <!-- try a gesture -->
-    <section aria-labelledby="test-title">
-      <h2 id="test-title">Test</h2>
-      <form id="test-form">
-        <input id="test-gesture" aria-label="Gesture string" placeholder="Gesture string" list="signal-options" maxlength="100" autocomplete="off" required>
-        <label>Delay <input id="test-delay" type="number" min="0" max="30" step="0.5" value="3" aria-label="Delay in seconds" required> s</label>
-        <button id="test-button" type="submit" disabled>Launch</button>
-      </form>
-      <p id="test-result" role="status" hidden></p>
-    </section>
-  </main>
-  <datalist id="signal-options"></datalist>
-  <datalist id="key-options"><option value="left"><option value="right"><option value="up"><option value="down"><option value="space"><option value="enter"><option value="esc"><option value="tab"><option value="backspace"><option value="command"><option value="f1"></datalist>
-  <script>
+<!-- test execute only -->
+<section>
+  <h2>Test</h2>
+  <form id="test-form" class="controls">
+    <input id="test-gesture" list="gestures" placeholder="Gesture string" required>
+    <datalist id="gestures"></datalist>
+    <label>Delay <input id="test-delay" type="number" min="0" max="30" step="0.5" value="3"> s</label>
+    <button id="test-button">Launch</button>
+  </form>
+  <p id="test-result"></p>
+</section>
+</main>
+
+<script>
 "use strict";
 
-
-//helper n data
 const $=id=>document.getElementById(id);
-const actionNames = {
-  key: "Key press", hotkey: "Shortcut", click: "Mouse click",
-  double_click: "Double click", scroll: "Scroll up/down", hscroll: "Scroll left/right"
-};
-const defaults = {key: "left", hotkey: ["command", "c"], click: "left", double_click: "left", scroll: 3, hscroll: 3};
-const modelSignals = ["No Gesture", "Swipe Left", "Swipe Right", "Open Twice", "Grab", "Swipe Up", "Swipe Down"];
-const statusNames = {
-  executed: "Executed", disabled: "Disabled", mapping_disabled: "Mapping off",
-  no_mapping: "No mapping", error: "Error", failsafe: "Fail-safe",
-  scheduled: "Scheduled", cancelled: "Cancelled"
-};
-let committed = null, draft = null, etag = null, writeChain = Promise.resolve();
-let saveTimer = null, editVersion = 0, conflicted = false;
-let pendingTest = null, countdownTimer = null, lastTestResultId = 0, testBusy = false;
-let cameraBusy=false,viewBusy=false;
-let profileBusy = false;
-let cameraRequestError = "";
+const signals=["No Gesture","Swipe Left","Swipe Right","Open Twice","Grab","Swipe Up","Swipe Down"];
+const names={key:"Key press",hotkey:"Shortcut",click:"Click",double_click:"Double click",scroll:"Scroll",hscroll:"Horizontal scroll"};
+const defaults={key:"left",hotkey:["command","c"],click:"left",double_click:"left",scroll:3,hscroll:3};
+let config=null;
+let dirty=false;
+let pending=null;
+let lastTest=0;
+let camera={status:"stopped",message:"Stopped",view:"normal"};
 
 
-// Camera stuff
-//update camera buttons
-function renderCamera(state) {
-  const active = ["starting", "running"].includes(state.status);
-  const error = cameraRequestError || state.view_error;
-
-  $("camera-start").disabled = cameraBusy || active;
-  $("camera-stop").disabled = cameraBusy || state.status === "stopped";
-  $("camera-view").disabled = cameraBusy || viewBusy || !!state.view_pending || state.status !== "running";
-  $("camera-view").textContent = state.view === "mini" ? "Normal view" : "Mini view";
-  $("camera-view").dataset.mode = state.view || "normal";
-
-  $("camera-status").textContent = error || state.message;
-  $("camera-status").classList.toggle("error", !!error || state.status === "error");
-  $("camera-event").hidden = !state.last_event;
-  $("camera-event").textContent = state.last_event ? `${state.last_event} — ${state.last_action.message}` : "";
-}
-
-// start / stop the camera
-async function controlCamera(start) {
-  cameraBusy = true;
-  cameraRequestError = "";
-
-  $("camera-start").disabled = $("camera-stop").disabled = $("camera-view").disabled = true;
-  try {
-    const options = start ? {method: "POST", body: JSON.stringify({})} : {method: "DELETE"};
-    const {data} = await api("/api/camera", options);
-    cameraBusy = false;
-    renderCamera(data);
-  } catch (error) {
-    cameraBusy = false;
-    cameraRequestError = error.message;
-    $("camera-start").disabled = false;
-    $("camera-stop").disabled = false;
-    $("camera-status").textContent = error.message;
-    $("camera-status").classList.add("error");
+// talk to python
+async function api(path,method="GET",data=null) {
+  const options={method};
+  if(data!==null) {
+    options.headers={"Content-Type":"application/json"};
+    options.body=JSON.stringify(data);
   }
+  const response=await fetch(path,options);
+  const result=await response.json();
+  if(!response.ok) throw new Error(result.error || "Request failed");
+  return result;
 }
 
-// change camera size
-$("camera-view").addEventListener("click", async () => {
-  if (viewBusy) return;
-  viewBusy = true;
-  cameraRequestError = "";
-  $("camera-view").disabled = true;
-  try {
-    const mode = $("camera-view").dataset.mode === "mini" ? "normal" : "mini";
-    const {data} = await api("/api/camera/view", {method: "POST", body: JSON.stringify({mode})});
-    viewBusy = false;
-    renderCamera(data);
-  } catch (error) {
-    cameraRequestError = error.message;
-    $("camera-status").textContent = error.message;
-    $("camera-status").classList.add("error");
-  } finally {viewBusy = false;}
-});
 
-$("camera-start").addEventListener("click", () => controlCamera(true));
-$("camera-stop").addEventListener("click", () => controlCamera(false));
-
-
-// make fields
-function element(tag, className, content) {
-  const node = document.createElement(tag);
-  if (className) node.className = className;
-  if (content !== undefined) node.textContent = content;
+// small html helpers
+function make(tag,cls="",text="") {
+  const node=document.createElement(tag);
+  node.className=cls;
+  if(text) node.textContent=text;
   return node;
 }
 
-function addOption(select, value, label = value) {
-  const option = element("option", "", label);
-  option.value = value;
-  select.append(option);
-}
-
-function readActionValue(type, value) {
-  if (type === "hotkey") return value.split("+").map((part) => part.trim());
-  if (["scroll", "hscroll"].includes(type)) return value === "" ? null : Number(value);
-  return value;
-}
-
-
-//read server data
-function applyConfig(response) {
-  committed = response.data;
-  etag = response.etag;
-  draft = structuredClone(committed);
-  renderConfig();
-}
-
-async function api(path, options = {}) {
-  const response = await fetch(path, {
-    cache: "no-store", ...options,
-    headers: {
-      ...(options.body ? {"Content-Type": "application/json"} : {}),
-      ...options.headers
-    }
-  });
-  const data = await response.json();
-
-  if (!response.ok) {
-    const error = new Error(data.error || "Request failed");
-    error.field = data.field;
-    error.status = response.status;
-    throw error;
-  }
-  return {data,etag:response.headers.get("ETag")};
-}
-
-
-//save settings
-function queueWrite(operation) {
-  const job = writeChain.then(operation);
-  writeChain = job.catch(() => {});
-  return job;
-}
-
-function saveState(text, failed = false) {
-  $("save-status").textContent = text;
-  $("save-status").classList.toggle("error", failed);
-}
-
-function configError(error) {
-  document.querySelectorAll('[aria-invalid="true"]').forEach((node) => node.removeAttribute("aria-invalid"));
-  $("config-error").hidden = !error;
-  $("config-error").textContent = error?.message || "";
-  if (!error) return;
-  saveState("Not saved", true);
-
-  const match = /^mappings\.(\d+)\.(signal|action|enabled)/.exec(error.field || "");
-  const row = match ? $("mapping-rows").children[Number(match[1])] : null;
-  if (row) {
-    const fields = {signal: ".signal", enabled: ".mapping-enabled", action: ".action-parameter"};
-    row.querySelector(fields[match[2]])?.setAttribute("aria-invalid", "true");
-  }
-  if (error.status === 409) conflicted = true;
-}
-
-function setEnabled(enabled) {
-  $("global-toggle").checked = enabled;
-  $("status-text").textContent = enabled ? "Active" : "Disabled";
-}
-
-function updateSignals() {
-  const signals = new Set([...modelSignals, ...draft.mappings.map((row) => row.signal.trim()).filter(Boolean)]);
-  const options = $("signal-options");
-  options.replaceChildren();
-  for (const signal of signals) addOption(options, signal);
-  $("add-mapping").disabled = draft.mappings.length >= 100;
+function option(select,value,label=value) {
+  const item=make("option","",label);
+  item.value=value;
+  select.append(item);
 }
 
 function changed() {
-  editVersion += 1;
-  clearTimeout(saveTimer);
-  saveState("Unsaved");
-  updateSignals();
-  saveTimer = setTimeout(() => saveDraft().catch(configError), 500);
+  dirty=true;
+  $("save-status").textContent="Unsaved";
 }
 
-//send latest settings
-async function persist(config) {
-  if (conflicted) throw new Error("Configuration changed elsewhere. Reload to continue.");
-  const response = await api("/api/config", {method: "PUT", headers: {"If-Match": etag}, body: JSON.stringify(config)});
-  committed = response.data;
-  etag = response.etag;
-  setEnabled(committed.enabled);
-  return committed;
-}
-
-// save a copy of edits
-function saveDraft() {
-  clearTimeout(saveTimer);
-  return queueWrite(async () => {
-    const snapshot = structuredClone(draft);
-    snapshot.enabled = committed.enabled;
-    if (JSON.stringify(snapshot) === JSON.stringify(committed)) {
-      configError(null);
-      saveState("Saved");
-      return;
-    }
-    const version = editVersion;
-    saveState("Saving…");
-    await persist(snapshot);
-    if (version === editVersion) {
-      configError(null);
-      saveState("Saved");
-    }
-  });
+function updateGestures() {
+  $("gestures").replaceChildren();
+  const all=new Set(signals);
+  for(const row of config.mappings) all.add(row.signal);
+  for(const name of all) option($("gestures"),name);
 }
 
 
-// mapping rows
+// build mapping table
 function renderRows() {
-  $("mapping-rows").replaceChildren();
+  $("rows").replaceChildren();
 
-  draft.mappings.forEach((mapping,index) => {
-    const tr=element("tr");
+  config.mappings.forEach((row,index)=>{
+    const tr=make("tr");
 
-    // gesture name box
-    const signalCell = element("td");
-    const signal = element("input", "signal");
-    signal.type = "text";
-    signal.value = mapping.signal;
-    signal.maxLength = 100;
-    signal.placeholder = "Gesture string";
-    signal.setAttribute("aria-label", `Signal ${index + 1}`);
-    signal.autocomplete = "off";
+    // gesture name
+    const signal=make("input","signal");
+    signal.value=row.signal;
+    signal.placeholder="Gesture string";
+    signal.addEventListener("input",()=>{row.signal=signal.value;changed();});
+    const cell1=make("td");
+    cell1.append(signal);
 
-    signal.addEventListener("input", () => {
-      mapping.signal = signal.value;
-      changed();
-    });
-    signalCell.append(signal);
+    // action type and value
+    const type=make("select");
+    for(const kind in names) option(type,kind,names[kind]);
+    type.value=row.action.type;
 
-    // action dropdown n its input
-    const actionCell = element("td");
-    const fields = element("div", "action-fields");
-    const type = element("select", "action-type");
-    type.setAttribute("aria-label", `Action type ${index + 1}`);
-    for (const [value, label] of Object.entries(actionNames))
-      addOption(type, value, label);
-    type.value = mapping.action.type;
+    const field=make("div","action");
+    field.append(type);
 
-    //check type of action input
-    function parameterControl() {
-      const isMouse = ["click", "double_click"].includes(mapping.action.type);
-      const parameter = element(isMouse ? "select" : "input", "action-parameter");
-      parameter.setAttribute("aria-label", `Action value ${index + 1}`);
+    function actionInput() {
+      const kind=row.action.type;
+      const isClick=kind==="click" || kind==="double_click";
+      const input=make(isClick ? "select" : "input","param");
 
-      if (isMouse) {
-        for (const value of ["left", "right", "middle"]) {
-          addOption(parameter, value, value[0].toUpperCase() + value.slice(1));
-        }
-      } else if (["scroll", "hscroll"].includes(mapping.action.type)) {
-        parameter.type = "number";
-        parameter.min = -100;
-        parameter.max = 100;
-        parameter.step = 1;
-        parameter.title = mapping.action.type === "hscroll" ? "Positive: right. Negative: left." : "Positive: up. Negative: down.";
+      // select for mouse, text for keys, number for scroll
+      if(isClick) {
+        for(const b of ["left","right","middle"]) option(input,b);
+      } else if(kind==="scroll" || kind==="hscroll") {
+        input.type="number";
+        input.min=-100;input.max=100;input.step=1;
       } else {
-        parameter.type = "text";
-        parameter.autocomplete = "off";
-        parameter.maxLength = 80;
-        parameter.placeholder = mapping.action.type === "hotkey" ? "command+c" : "up + 3000";
-
-        if (mapping.action.type === "key") {
-          parameter.title = "Optional hold duration in milliseconds, e.g. up + 3000.";
-          parameter.setAttribute("list", "key-options");
-        }
+        input.type="text";
+        input.placeholder=kind==="hotkey" ? "command+c" : "up + 3000";
       }
+      if(Array.isArray(row.action.value)) input.value=row.action.value.join("+");
+      else input.value=row.action.value;
 
-      parameter.value = Array.isArray(mapping.action.value) ? mapping.action.value.join("+") : mapping.action.value;
-      parameter.addEventListener(isMouse ? "change" : "input", () => {
-        mapping.action.value = readActionValue(mapping.action.type, parameter.value);
+      input.addEventListener("input",()=>{
+        let value=input.value;
+        if(kind==="hotkey") value=value.split("+").map(s=>s.trim());
+        if(kind==="scroll" || kind==="hscroll") value=Number(value);
+        row.action.value=value;
         changed();
       });
-      return parameter;
+      return input;
     }
 
-    type.addEventListener("change", () => {
-      mapping.action = {type: type.value, value: structuredClone(defaults[type.value])};
-      fields.lastElementChild.replaceWith(parameterControl());
+    field.append(actionInput());
+    type.addEventListener("change",()=>{
+      row.action={type:type.value,value:structuredClone(defaults[type.value])};
+      field.lastElementChild.replaceWith(actionInput());
       changed();
     });
-    fields.append(type, parameterControl());
-    actionCell.append(fields);
+    const cell2=make("td");
+    cell2.append(field);
 
-    // enable / delete
-    const enabledCell = element("td");
-    const enabled = element("input", "mapping-enabled");
-    enabled.type = "checkbox";
-    enabled.checked = mapping.enabled;
-    enabled.setAttribute("aria-label", `Enable mapping ${index + 1}`);
-    enabled.addEventListener("change", () => {
-      mapping.enabled = enabled.checked;
-      changed();
+    // enable and delete
+    const check=make("input");
+    check.type="checkbox";
+    check.checked=row.enabled;
+    check.addEventListener("change",()=>{row.enabled=check.checked;changed();});
+    const cell3=make("td");
+    cell3.append(check);
+
+    const del=make("button","","Delete");
+    del.addEventListener("click",()=>{
+      config.mappings.splice(index,1);
+      renderRows();changed();
     });
-    enabledCell.append(enabled);
+    const cell4=make("td");
+    cell4.append(del);
 
-    const deleteCell = element("td");
-    const remove = element("button", "", "Delete");
-    remove.type = "button";
-    remove.setAttribute("aria-label", `Delete mapping ${index + 1}`);
-    remove.addEventListener("click", () => {
-      draft.mappings.splice(index, 1);
-      renderRows();
-      changed();
-    });
-
-    deleteCell.append(remove);
-
-    tr.append(signalCell, actionCell, enabledCell, deleteCell);
-    $("mapping-rows").append(tr);
+    tr.append(cell1,cell2,cell3,cell4);
+    $("rows").append(tr);
   });
-
-  updateSignals();
+  updateGestures();
 }
 
 
-// try gestures
-function statusLabel(status) {return element("span", "", statusNames[status] || status);}
-
-// show current test result
-function renderTestResult(data) {
-  const result = $("test-result");
-  result.classList.toggle("error", ["error", "failsafe"].includes(data.status));
-  result.replaceChildren(statusLabel(data.status), element("span", "", data.action || data.message));
-  const detail = data.blocked_reason || (data.action && data.status !== "executed" ? data.message : "");
-  if (detail) result.append(element("span", "result-detail", detail));
-
-  result.hidden = false;
-  if (data.test_id) lastTestResultId = Math.max(lastTestResultId, data.test_id);
+// save or load profiles
+function showConfig(data) {
+  config=data;
+  dirty=false;
+  $("profile").value=config.active_profile;
+  $("enabled").checked=config.enabled;
+  $("control-status").textContent=config.enabled ? "Active" : "Disabled";
+  $("save-status").textContent="Saved";
+  renderRows();
 }
 
-function renderCountdown() {
-  if (!pendingTest) return;
-  const seconds = Math.max(0, Math.ceil((Date.parse(pendingTest.scheduled_for) - Date.now()) / 1000));
-  const text = seconds ? `Launch in ${seconds} s` : "Launching…";
-  const detail = $("test-result").querySelector(".result-detail");
-  if (detail && detail.textContent !== text) detail.textContent = text;
+async function save() {
+  const data=await api("/api/config","PUT",config);
+  showConfig(data);
 }
 
-// wait timer stuff
-function setPendingTest(pending) {
-  const changed = pending?.test_id !== pendingTest?.test_id;
-  pendingTest = pending;
-  $("test-button").type = pending ? "button" : "submit";
-  $("test-button").replaceChildren(document.createTextNode(pending ? "Cancel" : "Launch"));
-  $("test-button").disabled = testBusy || profileBusy;
+$("save").addEventListener("click",async()=>{
+  try {await save();$("error").textContent="";}
+  catch(e) {$("error").textContent=e.message;}
+});
 
-  $("test-gesture").disabled = $("test-delay").disabled = !!pending;
-  if (pending && changed) {
-    $("test-gesture").value = pending.gesture;
-    $("test-delay").value = pending.delay_ms / 1000;
-    clearInterval(countdownTimer);
+$("add").addEventListener("click",()=>{
+  config.mappings.push({signal:"",enabled:true,action:{type:"key",value:"left"}});
+  renderRows();changed();
+});
 
-    $("test-result").classList.remove("error");
-    $("test-result").replaceChildren(statusLabel("scheduled"), element("span", "", pending.action || pending.gesture), element("span", "result-detail"));
-    $("test-result").hidden = false;
-    renderCountdown();
-    countdownTimer = setInterval(renderCountdown, 250);
-  } else if (!pending) {
-    clearInterval(countdownTimer);
-    countdownTimer = null;
-  }
-}
-
-function syncTestState(data) {
-  if (pendingTest && (!data.pending_test || data.pending_test.test_id < pendingTest.test_id)
-      && (!data.test_result || data.test_result.test_id < pendingTest.test_id)) return;
-  if (data.pending_test) {
-    if (data.pending_test.test_id <= lastTestResultId) return;
-    setPendingTest(data.pending_test);
-  } else {
-    setPendingTest(null);
-    if (data.test_result && data.test_result.test_id > lastTestResultId) renderTestResult(data.test_result);
-  }
-}
-
-
-// page status
-// get current state every second
-async function refreshStatus() {
+$("profile").addEventListener("change",async()=>{
+  const next=Number($("profile").value);
   try {
-    const {data}=await api("/api/status");
-    syncTestState(data);
-    if (data.camera) renderCamera(data.camera);
-    $("connection-error").hidden = true;
-    if (committed) {
-      if (data.revision >= Number(etag.replaceAll('"', '')) && !$("global-toggle").disabled) {
-        if (!data.enabled) committed.enabled = false;
-        setEnabled(data.enabled);
-      }
-      if (`"${data.revision}"` !== etag && !$("global-toggle").disabled && $("save-status").textContent === "Saved") {
-        await queueWrite(async () => {
-          if ($("save-status").textContent !== "Saved") return;
-          const version = editVersion;
-          const latest = await api("/api/config");
-          if (version !== editVersion || $("save-status").textContent !== "Saved") return;
-          applyConfig(latest);
-        });
-      }
+    if(dirty) await save();
+    const data=await api("/api/profile","POST",{profile:next});
+    showConfig(data);
+    $("error").textContent="";
+  } catch(e) {
+    $("profile").value=config.active_profile;
+    $("error").textContent=e.message;
+  }
+});
+
+$("enabled").addEventListener("change",async()=>{
+  const old=config.enabled;
+  config.enabled=$("enabled").checked;
+  try {await save();$("error").textContent="";}
+  catch(e) {
+    config.enabled=old;
+    $("enabled").checked=old;
+    $("error").textContent=e.message;
+  }
+});
+
+
+// camera controls
+function renderCamera(state) {
+  camera=state;
+  const active=state.status==="running" || state.status==="starting";
+  $("start-camera").disabled=active;
+  $("stop-camera").disabled=state.status==="stopped";
+  $("view-camera").disabled=state.status!=="running" || !!state.view_pending;
+  $("view-camera").textContent=state.view==="mini" ? "Normal view" : "Mini view";
+  $("camera-status").textContent=state.view_error || state.message;
+  $("camera-event").textContent=state.last_event ? state.last_event+" — "+(state.last_action?.message || "") : "";
+}
+
+async function cameraRequest(method,path,data=null) {
+  try {renderCamera(await api(path,method,data));$("error").textContent="";}
+  catch(e) {$("error").textContent=e.message;}
+}
+
+$("start-camera").onclick=()=>cameraRequest("POST","/api/camera",{});
+$("stop-camera").onclick=()=>cameraRequest("DELETE","/api/camera");
+$("view-camera").onclick=()=>{
+  const mode=camera.view==="mini" ? "normal" : "mini";
+  cameraRequest("POST","/api/camera/view",{mode});
+};
+
+
+// test button always executes
+$("test-form").addEventListener("submit",async(e)=>{
+  e.preventDefault();
+  try {
+    if(pending) {
+      const result=await api("/api/test","DELETE");
+      pending=null;
+      $("test-result").textContent=result.message || "Cancelled";
+    } else {
+      if(dirty) await save();
+      const gesture=$("test-gesture").value.trim();
+      const delay_ms=Math.round(Number($("test-delay").value)*1000);
+      const result=await api("/api/test","POST",{gesture,delay_ms});
+      if(result.status==="scheduled") pending=result;
+      else $("test-result").textContent=result.message+" — "+(result.action || gesture);
     }
-  } catch (error) {
-    $("connection-error").textContent = error.status === 403 ? error.message : "Connection lost. Check that the app is running.";
-    $("connection-error").hidden = false;
-    $("status-text").textContent = "Offline";
+    updateTest();
+  } catch(err) {$("test-result").textContent=err.message;}
+});
+
+function updateTest() {
+  $("test-button").textContent=pending ? "Cancel" : "Launch";
+  $("test-gesture").disabled=!!pending;
+  $("test-delay").disabled=!!pending;
+  if(pending) {
+    const secs=Math.max(0,Math.ceil((Date.parse(pending.scheduled_for)-Date.now())/1000));
+    $("test-result").textContent="Launching in "+secs+" s";
   }
 }
 
 
-//UI edits
-function renderConfig() {
-  $("profile-select").value = String(draft.active_profile || 1);
-  setEnabled(committed.enabled);
-  renderRows();
+// get test and camera status every second
+async function refresh() {
+  try {
+    const data=await api("/api/status");
+    renderCamera(data.camera);
+    if(data.pending_test) pending=data.pending_test;
+    else pending=null;
+
+    if(data.test_result && data.test_result.test_id>lastTest) {
+      lastTest=data.test_result.test_id;
+      $("test-result").textContent=data.test_result.message || data.test_result.status;
+    }
+    updateTest();
+    if(config && !dirty && !$("enabled").disabled) {
+      config.enabled=data.enabled;
+      $("enabled").checked=data.enabled;
+      $("control-status").textContent=data.enabled ? "Active" : "Disabled";
+    }
+  } catch(e) {
+    $("error").textContent="Connection lost: "+e.message;
+  }
 }
-$("add-mapping").addEventListener("click", () => {
-  draft.mappings.push({signal: "", action: {type: "key", value: "left"}, enabled: true});
-  renderRows();
-  changed();
-  $("mapping-rows").lastElementChild.querySelector("input").focus();
-});
 
-
-// change profile
-$("profile-select").addEventListener("change", async () => {
-  const profile = Number($("profile-select").value);
-  const previous = committed.active_profile || 1;
-  if (profile === previous) return;
-  if (profileBusy || testBusy || $("global-toggle").disabled) {
-    $("profile-select").value = String(previous);
-    return;
-  }
-  profileBusy = true;
-  $("profile-select").disabled = $("global-toggle").disabled = $("test-button").disabled = true;
-  $("add-mapping").disabled = true;
-  $("mapping-rows").querySelectorAll("input, select, button").forEach((control) => {control.disabled = true;});
-  try {
-    await saveDraft();
-    await queueWrite(async () => {
-      const response = await api("/api/profile", {method: "POST", headers: {"If-Match": etag},
-        body: JSON.stringify({profile})});
-      applyConfig(response);
-      $("test-result").hidden = true;
-      configError(null);
-      saveState("Saved");
-    });
-    await refreshStatus();
-  } catch (error) {
-    $("profile-select").value = String(committed.active_profile || previous);
-    configError(error);
-  } finally {
-    profileBusy = false;
-    $("profile-select").disabled = $("global-toggle").disabled = false;
-    $("test-button").disabled = testBusy || profileBusy;
-    $("mapping-rows").querySelectorAll("input, select, button").forEach((control) => {control.disabled = false;});
-    updateSignals();
-  }
-});
-
-
-// buttons n tests
-$("global-toggle").addEventListener("change", async () => {
-  const enabled = $("global-toggle").checked;
-  $("global-toggle").disabled = true;
-  try {
-    if (enabled) await saveDraft();
-    await queueWrite(async () => {
-      if (!enabled) {
-        const latest = await api("/api/config"); committed = latest.data; etag = latest.etag; conflicted = false;
-      }
-      await persist({...committed, enabled});
-    });
-  } catch (error) {
-    configError(error);
-    setEnabled(committed.enabled);
-  } finally {
-    $("global-toggle").disabled = false;
-  }
-});
-
-$("test-form").addEventListener("submit", async (event) => {
-  event.preventDefault();
-  const gesture = $("test-gesture").value.trim();
-  if (!gesture || pendingTest || testBusy || profileBusy) return;
-  const delayMs = Math.round(Number($("test-delay").value) * 1000);
-  testBusy = true;
-  $("test-button").disabled = true;
-  try {
-    await saveDraft();
-    const {data} = await api("/api/test", {method: "POST", body: JSON.stringify({gesture, delay_ms: delayMs})});
-
-    // test running or still waiting
-    if (data.status === "scheduled") setPendingTest(data);
-    else renderTestResult(data);
-    if (!data.controller_enabled) {committed.enabled = false; setEnabled(false);}
-    await refreshStatus();
-  } catch (error) {
-    if ((error.field && error.field !== "delay_ms") || error.status === 409) configError(error);
-    $("test-result").classList.add("error");
-    $("test-result").textContent = error.message;
-    $("test-result").hidden = false;
-  } finally {
-    testBusy = false;
-    $("test-button").disabled = false;
-  }
-});
-
-$("test-button").addEventListener("click", async (event) => {
-  if (!pendingTest || testBusy || profileBusy) return;
-  event.preventDefault();
-  testBusy = true;
-  $("test-button").disabled = true;
-  try {
-    const {data} = await api("/api/test", {method: "DELETE"});
-    setPendingTest(null);
-    if (data.status !== "idle") renderTestResult(data);
-    await refreshStatus();
-  } catch (error) {
-    $("connection-error").textContent = `Could not cancel: ${error.message}`;
-    $("connection-error").hidden = false;
-  } finally {
-    testBusy = false;
-    $("test-button").disabled = false;
-  }
-});
-
-window.addEventListener("beforeunload", (event) => {
-  if (["Unsaved", "Saving…", "Not saved"].includes($("save-status").textContent)) {
-    event.preventDefault();
-    event.returnValue = "";
-  }
-});
-
-
-// boot
 async function start() {
   try {
-    const response = await api("/api/config");
-    applyConfig(response);
-    saveState("Saved");
-    for (const id of ["global-toggle", "add-mapping", "test-button", "profile-select"]) $(id).disabled = false;
-    await refreshStatus();
-    const poll = async () => {await refreshStatus(); setTimeout(poll, 1000);};
-    setTimeout(poll, 1000);
-  } catch (error) {
-    $("connection-error").textContent = error.message;
-    $("connection-error").hidden = false;
-    saveState("Unavailable", true);
-  }
+    showConfig(await api("/api/config"));
+    await refresh();
+    setInterval(refresh,1000);
+  } catch(e) {$("error").textContent=e.message;}
 }
+
+window.addEventListener("beforeunload",e=>{
+  if(dirty) {e.preventDefault();e.returnValue="";}
+});
+
 start();
-  </script>
+</script>
 </body>
 </html>
