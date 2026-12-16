@@ -1,4 +1,3 @@
-
 import time
 import json
 import os
@@ -9,28 +8,18 @@ from collections import deque
 from pathlib import Path
 
 import cv2
-import mediapipe as mp
 import numpy as np
 import torch
-from torch import nn
-from torch.nn import functional as F
+from model import INPUT_DIM, WINDOW_SIZE as FRAMES, CLASSES as NAMES
+from model import load_model as load_cnn
+from landmarker import HandLandmarker
 
 
-# ============================================================
-# SETTINGS
-# ============================================================
+# Settings
 
 ROOT = Path(__file__).resolve().parent
 WEIGHTS = ROOT / "weights/gesture_cnn_120f_7class (2).pt"
-HAND_MODEL = ROOT / "weights/hand_landmarker.task"
-
-NAMES = [
-    "No Gesture", "Swipe Left", "Swipe Right",
-    "Open Twice", "Grab", "Swipe Up", "Swipe Down"
-]
-
-FRAMES = 120
-FRAME_OPTIONS = (30,)
+OBSERVED_FRAMES = 30
 PREDICT_EVERY = 0.025
 EMA_WEIGHT = 0.44
 MIN_TRACKED = 0.50
@@ -39,7 +28,6 @@ COOLDOWN = 0.025
 RELEASE_TIME = 0.025
 NEUTRAL_COUNT = 2
 
-# Confidence, margin. Grab (4) is intentionally absent.
 THRESHOLDS = {
     1: (0.60, 0.04),
     2: (0.50, 0.04),
@@ -54,66 +42,24 @@ CAMERA_HEIGHT = 360
 
 ACTIONS = tuple(THRESHOLDS)
 
-
-# ============================================================
-# CNN - SAME CHECKPOINT KEYS AND ARCHITECTURE
-# ============================================================
-
-class CausalConv1d(nn.Conv1d):
-    def forward(self, x):
-        p = (self.kernel_size[0] - 1) * self.dilation[0]
-        return super().forward(F.pad(x, (p, 0)))
-
-
-class GestureCNN(nn.Module):
-    def __init__(self, hidden):
-        super().__init__()
-        self.projection = nn.Sequential(nn.Linear(63, hidden), nn.ReLU())
-
-        layers = [CausalConv1d(hidden, hidden, 5), nn.ReLU()]
-        for d in (2, 4, 8, 16, 32):
-            layers += [CausalConv1d(hidden, hidden, 3, dilation=d), nn.ReLU()]
-
-        self.temporal = nn.Sequential(*layers)
-        self.classifier = nn.Linear(hidden, 7)
-
-    def forward(self, x):
-        x = self.projection(x).transpose(1, 2)
-        return self.classifier(self.temporal(x)[:, :, -1])
-
-
 def load_model():
-    checkpoint = torch.load(WEIGHTS, map_location="cpu", weights_only=True)
-
-    state = checkpoint
-    for key in ("model_state_dict", "state_dict", "model", "weights"):
-        if isinstance(checkpoint, dict) and isinstance(checkpoint.get(key), dict):
-            state = checkpoint[key]
-            break
-
-    state = {k.removeprefix("module."): v for k, v in state.items()}
-    hidden = state["projection.0.weight"].shape[0]
-
-    model = GestureCNN(hidden)
-    model.load_state_dict(state, strict=True)
-    model.eval()
-
+    model = load_cnn(WEIGHTS)
+    hidden = model.projection[0].out_features
     print(f"Loaded {WEIGHTS.name} | hidden={hidden}")
     return model
 
 
-# ============================================================
-# BUFFER AND CLASSIFICATION
-# ============================================================
+# Buffer and classification
 
 def add_frame(buffer, features, detected, observed):
+    # Repeat live observations to match the training input length.
     for _ in range(FRAMES // observed):
         buffer.append((features.copy(), detected))
 
 
 def clear_to_no_hand(buffer):
     buffer.clear()
-    zero = np.zeros(63, dtype=np.float32)
+    zero = np.zeros(INPUT_DIM, dtype=np.float32)
     buffer.extend((zero.copy(), False) for _ in range(FRAMES))
 
 
@@ -145,9 +91,7 @@ def classify(p):
     return winner, f"{confidence:.0%} / margin {margin:.0%}"
 
 
-# ============================================================
-# THREE-STATE NAVIGATION MACHINE
-# ============================================================
+# Gesture rearming
 
 class Navigation:
     def __init__(self):
@@ -214,9 +158,7 @@ class Navigation:
         return gesture
 
 
-# ============================================================
-# DISPLAY
-# ============================================================
+# Display
 
 LINKS = [
     (0, 1), (1, 2), (2, 3), (3, 4),
@@ -228,7 +170,7 @@ LINKS = [
 ]
 
 
-def display(frame, landmarks, scores, nav, observed, tracked, now, *, mini=False, buffer_full=True):
+def display(frame, landmarks, scores, nav, observed, tracked, now, *, mini=False):
     h, w = frame.shape[:2]
     frame = frame.copy()
 
@@ -291,9 +233,7 @@ def display(frame, landmarks, scores, nav, observed, tracked, now, *, mini=False
     return cv2.hconcat((frame, panel))
 
 
-# ============================================================
-# MAIN
-# ============================================================
+# Camera preview
 
 WINDOW_NAME = "Gesture Navigation"
 MINI_SIZE = (320, 240)
@@ -431,7 +371,7 @@ class PreviewWindow:
             window.setIgnoresMouseEvents_(saved["mouse"])
             window.setFrame_display_(saved["frame"], True)
 
-    def show(self, frame, landmarks, scores, nav, observed, tracked, now, *, buffer_full):
+    def show(self, frame, landmarks, scores, nav, observed, tracked, now):
         target = self.requested
         changed = target != self.mode
         if changed and self.mode == "normal":
@@ -447,7 +387,7 @@ class PreviewWindow:
                 changed = False
                 self._emit("Could not switch camera view.")
         screen = display(frame, landmarks, scores, nav, observed, tracked, now,
-                         mini=target == "mini", buffer_full=buffer_full)
+                         mini=target == "mini")
         self._show_frame(screen)
         if changed:
             try:
@@ -459,7 +399,7 @@ class PreviewWindow:
                 except Exception:
                     pass
                 restored = display(frame, landmarks, scores, nav, observed, tracked, now,
-                                   mini=self.mode == "mini", buffer_full=buffer_full)
+                                   mini=self.mode == "mini")
                 self._show_frame(restored)
                 self._emit("Could not switch camera view.")
             else:
@@ -487,24 +427,23 @@ def main(view_commands=None):
     camera = cv2.VideoCapture(CAMERA_INDEX)
 
     if not camera.isOpened():
+        camera.release()
         raise RuntimeError("Cannot open webcam")
 
     camera.set(cv2.CAP_PROP_FRAME_WIDTH, CAMERA_WIDTH)
     camera.set(cv2.CAP_PROP_FRAME_HEIGHT, CAMERA_HEIGHT)
 
-    options = mp.tasks.vision.HandLandmarkerOptions(
-        base_options=mp.tasks.BaseOptions(model_asset_path=str(HAND_MODEL)),
-        running_mode=mp.tasks.vision.RunningMode.VIDEO,
-        num_hands=1,
-    )
-    tracker = mp.tasks.vision.HandLandmarker.create_from_options(options)
+    try:
+        tracker = HandLandmarker(download=False)
+    except Exception:
+        camera.release()
+        raise
 
     buffer = deque(maxlen=FRAMES)
     nav = Navigation()
-    observed = FRAME_OPTIONS[0]
+    observed = OBSERVED_FRAMES
     smooth = None
     last_prediction = float("-inf")
-    mp_timestamp = -1
     minimum = int(np.ceil(FRAMES * MIN_TRACKED))
 
     view = PreviewWindow(view_commands)
@@ -518,23 +457,9 @@ def main(view_commands=None):
                 continue
 
             now = time.monotonic()
-            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            image = mp.Image(
-                image_format=mp.ImageFormat.SRGB,
-                data=np.ascontiguousarray(rgb),
-            )
-
-            mp_timestamp = max(mp_timestamp + 1, int(now * 1000))
-            result = tracker.detect_for_video(image, mp_timestamp)
-
-            landmarks = None
-            features = np.zeros(63, dtype=np.float32)
-
-            if result.hand_landmarks:
-                landmarks = np.array([
-                    (p.x, p.y, p.z) for p in result.hand_landmarks[0]
-                ], dtype=np.float32)
-                features = landmarks.reshape(63)
+            landmarks = tracker.detect(frame, now=now)
+            features = (landmarks.reshape(INPUT_DIM) if landmarks is not None
+                        else np.zeros(INPUT_DIM, dtype=np.float32))
 
             detected = landmarks is not None
             add_frame(buffer, features, detected, observed)
@@ -562,8 +487,7 @@ def main(view_commands=None):
                     smooth = None
                     tracked = 0
 
-            if not view.show(frame, landmarks, smooth, nav, observed, tracked, now,
-                             buffer_full=len(buffer) == FRAMES):
+            if not view.show(frame, landmarks, smooth, nav, observed, tracked, now):
                 break
 
     finally:
