@@ -60,6 +60,7 @@ For Swipe Up, Down, Left Right, Open Twice I recommend making the motions below:
 
 <img width="842" height="445" alt="Screenshot 2026-12-16 at 7 31 09 PM" src="https://github.com/user-attachments/assets/eb4780bc-8eff-4a8d-ba30-1f37d02c532e" />
 
+<img width="842" height="445" alt="Screenshot 2026-12-16 at 7 32 07 PM" src="https://github.com/user-attachments/assets/b1aeb0a3-cc0c-4416-bcc7-bf4421fcaf29" />
 
 ## Device Selection
 
@@ -72,6 +73,3 @@ We load the weights (relatively light download) in weights/... - there is a sing
 
 ## Training
 Use train.ipynb locally or in Google Colab.
-  <img width="842" height="445" alt="Screenshot 2026-12-16 at 7 32 07 PM" src="https://github.com/user-attachments/assets/b1aeb0a3-cc0c-4416-bcc7-bf4421fcaf29" />
-
-Note that some 
