@@ -158,7 +158,7 @@ def main(view_commands=None):
     camera.set(cv2.CAP_PROP_FRAME_WIDTH, CAMERA_WIDTH)
     camera.set(cv2.CAP_PROP_FRAME_HEIGHT, CAMERA_HEIGHT)
     try:
-        tracker = HandLandmarker(download=False)
+        tracker = HandLandmarker(download=True)
     except Exception:
         camera.release()
         raise
