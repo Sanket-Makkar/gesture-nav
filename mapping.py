@@ -12,11 +12,7 @@ from mapping_camera import CameraController
 # paths and default mappings
 ROOT = Path(__file__).resolve().parent
 CONFIG=ROOT/'mapping_config.json'
-DEFAULT_ROWS = [
-    {'signal':'Swipe Left','action':{'type':'key','value':'left'},'enabled':True},
-    {'signal':'Swipe Right','action':{'type':'key','value':'right'},'enabled':True},
-    {'signal':'Grab','action':{'type':'click','value':'left'},'enabled':True}
-]
+DEFAULT_ROWS = []
 
 # check mapping rows before saving
 def check_rows(rows):
