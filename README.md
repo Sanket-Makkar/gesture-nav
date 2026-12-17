@@ -55,10 +55,15 @@ Key Files (for functionality) include:
 
   you can then link these to key presses, shortcuts, and more. 
   My preferred setting is all keypresses, with:
+  
   Swipe left --> left
+  
   Swipe Right --> right
+  
   Swipe Up --> up
+  
   Swipe Down --> down
+  
   Open Twice --> space.
 
   The keymap currently only being tested on MacOS, please 
