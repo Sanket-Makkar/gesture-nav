@@ -31,10 +31,11 @@ Key Files (for functionality) include:
     source .venv/bin/activate
     pip install -r requirements.txt
 
-## Run
+## Run Basic Demo
     # demo alone just to see predictions
     python3 demo.py
 
+## Run Fully
     # to experience the application
     python3 mapping.py
     # this will cause locally run web-app to pop up on http://127.0.0.1:5050
