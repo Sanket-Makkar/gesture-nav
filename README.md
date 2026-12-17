@@ -37,7 +37,10 @@ Key Files (for functionality) include:
     # "Swipe Up"
     # "Swipe Down"
 
-    For "Grab", since it causing too much conflicts and mismatching in real run, and for demostration purpose, we disable it in demo.py. More detail performance information about this class could be found in the report.
+    For "Grab", since it causing too much conflicts 
+    and mismatching in real run, and for demostration purpose, 
+    we disable it in demo.py. More detail performance information about 
+    this class could be found in the report.
 
     # you can then link these to key presses, shortcuts, and more. 
     # My preferred setting is all keypresses, with:
@@ -47,9 +50,13 @@ Key Files (for functionality) include:
     # Swipe Down --> down
     # Open Twice --> space.
 
-    The keymap currently only being tested on MacOS, please allow the camera permission and add permision for the app you are launching the code (vscode or terminal, cmd, etc.)System Settings → Privacy & Security → Accessibility
+    The keymap currently only being tested on MacOS, please 
+    allow the camera permission and add permision for the 
+    app you are launching the code (vscode or terminal, cmd, etc.)
+    System Settings → Privacy & Security → Accessibility
 
-    you could follow the setup in screenshot bellow to setup the keybind. For more advanced keybind, you may refer to the MacOS system shotcut.
+    you could follow the setup in screenshot bellow to setup the keybind.
+    For more advanced keybind, you may refer to the MacOS system shotcut.
 
 ## What you will see on using mapping.py and example keybind
 <img width="842" height="623" alt="Screenshot 2026-12-16 at 7 26 37 PM" src="https://github.com/user-attachments/assets/2e4f3acf-8cf9-47d2-a82f-7a7c76293079" />
