@@ -49,7 +49,7 @@ Key Files (for functionality) include:
 
   For "Grab", since it causing too much conflicts 
   and mismatching in real run, and for demostration purpose, 
-  we disable it in demo.py. More detail performance information about 
+  we disable it in demo.py and mapping.py. More detail performance information about 
   this class could be found in the report.
 
     # you can then link these to key presses, shortcuts, and more. 
