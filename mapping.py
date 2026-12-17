@@ -3,7 +3,7 @@ import json
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from threading import RLock, Timer
+from threading import Timer
 
 from flask import Flask, jsonify, request
 from mapping_actions import ActionController, ValidationError, check_action, describe_action
@@ -43,56 +43,45 @@ def check_rows(rows):
 
 class Settings:
     def __init__(self,path):
-        self.path = Path(path)
-        self.lock = RLock()
-        self.enabled = False  # always start disabled
+        self.path=Path(path)
+        self.enabled=False
         self.active=1
-        self.profiles = [deepcopy(DEFAULT_ROWS) for _ in range(3)]
+        self.profiles=[deepcopy(DEFAULT_ROWS) for _ in range(3)]
         if self.path.exists():
-            data = json.loads(self.path.read_text(encoding='utf-8'))
-            self.active = data.get('active_profile',1)
+            data=json.loads(self.path.read_text())
+            self.active=data.get('active_profile',1)
             if 'profiles' in data:
-                self.profiles = [check_rows(p['mappings']) for p in data['profiles']]
+                self.profiles=[p['mappings'] for p in data['profiles']]
             else:
                 # older config only had one profile
-                rows = check_rows(data['mappings'])
-                self.profiles=[deepcopy(rows) for _ in range(3)]
-        if self.active not in (1,2,3) or len(self.profiles)!=3:
-            raise ValidationError('Invalid saved profiles')
-        self.write()
+                self.profiles=[deepcopy(data['mappings']) for _ in range(3)]
 
     def current(self):
-        with self.lock:
-            return {'enabled':self.enabled,'active_profile':self.active,
-                    'mappings':deepcopy(self.profiles[self.active-1])}
+        return {'enabled':self.enabled,'active_profile':self.active,
+                'mappings':deepcopy(self.profiles[self.active-1])}
 
     def write(self):
-        self.path.parent.mkdir(parents=True,exist_ok=True)
-        data = {'enabled':self.enabled,'active_profile':self.active,
-              'profiles':[{'mappings':p} for p in self.profiles]}
-        temp = self.path.with_suffix('.tmp')
-        temp.write_text(json.dumps(data,indent=2)+'\n',encoding='utf-8')
-        temp.replace(self.path)
+        data={'active_profile':self.active,'profiles':[{'mappings':p} for p in self.profiles]}
+        self.path.write_text(json.dumps(data,indent=2)+'\n')
 
     def save(self,data):
-        if not isinstance(data,dict) or type(data.get('enabled')) is not bool:
+        if not isinstance(data,dict):
             raise ValidationError('Invalid settings')
         rows=check_rows(data.get('mappings'))
-        with self.lock:
-            if data.get('active_profile') != self.active:
-                raise ValidationError('Switch profile first')
-            self.profiles[self.active-1]=rows
-            self.enabled = data['enabled']
-            self.write()
-            return self.current()
+        if data.get('active_profile') != self.active:
+            raise ValidationError('Switch profile first')
+        self.profiles[self.active-1]=rows
+        self.enabled=bool(data.get('enabled'))
+        self.write()
+        return self.current()
+
     # switch profile
     def switch(self,number):
-        if type(number) is not int or number not in (1,2,3):
+        if number not in (1,2,3):
             raise ValidationError('Profile must be 1, 2 or 3')
-        with self.lock:
-            self.active=number
-            self.write()
-            return self.current()
+        self.active=number
+        self.write()
+        return self.current()
 
 
 # run a gesture or test it manually
@@ -100,7 +89,6 @@ class GestureHandler:
     def __init__(self,settings,controller):
         self.settings = settings
         self.controller=controller
-        self.lock = RLock()
         self.pending=None
         self.timer=None
         self.test_result = None
@@ -116,8 +104,7 @@ class GestureHandler:
             if row['signal'] == gesture:
                 matched=row
                 break
-        result = {'gesture':gesture,'executed':False,'controller_enabled':config['enabled'],
-                'action':describe_action(matched['action']) if matched else None}
+        result = {'gesture':gesture,'action':describe_action(matched['action']) if matched else None}
 
         if not matched:
             result.update(status='no_mapping',message='No mapping found')
@@ -128,10 +115,10 @@ class GestureHandler:
         else:
             try:
                 self.controller.execute(matched['action'])
-                result.update(status='executed',executed=True,message='Executed')
+                result.update(status='executed',message='Executed')
             except Exception as e:
                 self.settings.enabled = False
-                result.update(status='error',message=str(e),controller_enabled=False)
+                result.update(status='error',message=str(e))
                 self.controller.release_all()
         return result
 
@@ -141,49 +128,45 @@ class GestureHandler:
             raise ValidationError('Enter a gesture')
         if type(delay_ms) is not int or not 0<=delay_ms<=30000:
             raise ValidationError('Delay must be 0 to 30 seconds')
-        with self.lock:
-            if self.pending:
-                raise ValidationError('Cancel the waiting test first')
-            self.test_id += 1
-            test_id=self.test_id
-            if delay_ms==0:
-                self.test_result = self.run(gesture)
-                self.test_result['test_id']=test_id
-                return self.test_result
-
-            when = datetime.now(timezone.utc)+timedelta(milliseconds=delay_ms)
-            self.pending={'test_id':test_id,'gesture':gesture,'status':'scheduled',
-                          'delay_ms':delay_ms,'scheduled_for':when.isoformat()}
-            self.timer = Timer(delay_ms/1000,self.finish,args=(test_id,))
-            self.timer.daemon = True
-            self.timer.start()
-            return dict(self.pending)
-
-    def finish(self,test_id):
-        with self.lock:
-            if not self.pending or self.pending['test_id']!=test_id:
-                return
-            gesture = self.pending['gesture']
-            self.pending=None
-            self.timer=None
+        if self.pending:
+            raise ValidationError('Cancel the waiting test first')
+        self.test_id += 1
+        test_id=self.test_id
+        if delay_ms==0:
             self.test_result = self.run(gesture)
             self.test_result['test_id']=test_id
+            return self.test_result
+
+        when = datetime.now(timezone.utc)+timedelta(milliseconds=delay_ms)
+        self.pending={'test_id':test_id,'gesture':gesture,'status':'scheduled',
+                      'delay_ms':delay_ms,'scheduled_for':when.isoformat()}
+        self.timer = Timer(delay_ms/1000,self.finish,args=(test_id,))
+        self.timer.daemon = True
+        self.timer.start()
+        return dict(self.pending)
+
+    def finish(self,test_id):
+        if not self.pending or self.pending['test_id']!=test_id:
+            return
+        gesture = self.pending['gesture']
+        self.pending=None
+        self.timer=None
+        self.test_result = self.run(gesture)
+        self.test_result['test_id']=test_id
 
     def cancel(self):
-        with self.lock:
-            if not self.pending:
-                return {'status':'idle'}
-            self.timer.cancel()
-            result = {'status':'cancelled','test_id':self.pending['test_id'],'message':'Cancelled'}
-            self.pending=None
-            self.timer=None
-            self.test_result=result
-            return result
+        if not self.pending:
+            return {'status':'idle'}
+        self.timer.cancel()
+        result = {'status':'cancelled','test_id':self.pending['test_id'],'message':'Cancelled'}
+        self.pending=None
+        self.timer=None
+        self.test_result=result
+        return result
 
     def status(self):
-        with self.lock:
-            return {'enabled':self.settings.enabled,'pending_test':self.pending,
-                    'test_result':self.test_result}
+        return {'enabled':self.settings.enabled,'pending_test':self.pending,
+                'test_result':self.test_result}
 
 
 # flask routes for the page
@@ -192,7 +175,8 @@ def create_app(config_path=CONFIG,controller=None):
     settings=Settings(config_path)
     handler = GestureHandler(settings,controller or ActionController())
     camera=CameraController(ROOT,handler.run)
-    app.extensions['airgesture'] = (settings,handler,camera)
+    app.handler=handler
+    app.camera=camera
 
 
     @app.errorhandler(ValidationError)
@@ -260,9 +244,10 @@ if __name__=='__main__':
     parser.add_argument('--port',type=int,default=5050)
     args=parser.parse_args()
     app=create_app()
-    settings,handler,camera=app.extensions['airgesture']
+    handler=app.handler
+    camera=app.camera
     try:
-        app.run(host='127.0.0.1',port=args.port,threaded=True,use_reloader=False)
+        app.run(host='127.0.0.1',port=args.port,use_reloader=False)
     finally:
         camera.stop()
         handler.cancel()

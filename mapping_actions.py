@@ -1,7 +1,7 @@
 import string
 import sys
 import time
-from threading import RLock, Timer
+from threading import Timer
 
 
 class ValidationError(ValueError):
@@ -87,7 +87,6 @@ class ActionController:
     def __init__(self,backend=None):
         self.backend = backend
         self.held={}
-        self.lock = RLock()
 
     def get_backend(self):
         if self.backend is None:
@@ -98,16 +97,15 @@ class ActionController:
 
     # keep the key down, restart its timer if it gets triggered again
     def hold(self,key,ms):
-        with self.lock:
-            old = self.held.get(key)
-            if old:
-                old.cancel()
-            else:
-                self.get_backend().keyDown(key,_pause=False)
-            timer = Timer(ms/1000,lambda: self.release(key,timer))
-            timer.daemon=True
-            self.held[key] = timer
-            timer.start()
+        old=self.held.get(key)
+        if old:
+            old.cancel()
+        else:
+            self.get_backend().keyDown(key,_pause=False)
+        timer = Timer(ms/1000,self.release,args=(key,))
+        timer.daemon=True
+        self.held[key] = timer
+        timer.start()
 
     def key_up(self,key):
         p = self.get_backend()
@@ -118,19 +116,16 @@ class ActionController:
         finally:
             p.FAILSAFE=old
 
-    def release(self,key,timer=None):
-        with self.lock:
-            if key not in self.held:
-                return
-            if timer and self.held[key] is not timer:
-                return
-            self.held.pop(key).cancel()
-            self.key_up(key)
+    def release(self,key):
+        timer=self.held.pop(key,None)
+        if timer is None:
+            return
+        timer.cancel()
+        self.key_up(key)
 
     def release_all(self):
-        with self.lock:
-            for key in list(self.held):
-                self.release(key)
+        for key in list(self.held):
+            self.release(key)
 
     def horizontal_scroll(self,amount):
         p = self.get_backend()
@@ -161,18 +156,7 @@ class ActionController:
             else:
                 p.press(key)
         elif kind == 'hotkey':
-            if any(key in self.held for key in value):
-                pressed = []
-                try:
-                    for key in value:
-                        p.keyDown(key,_pause=False)
-                        pressed.append(key)
-                finally:
-                    for key in reversed(pressed):
-                        if key not in self.held:
-                            self.key_up(key)
-            else:
-                p.hotkey(*value, interval=0.05)
+            p.hotkey(*value, interval=0.05)
         elif kind=='click':
             p.click(button=value)
         elif kind=='double_click':

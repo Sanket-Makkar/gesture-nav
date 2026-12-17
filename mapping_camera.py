@@ -1,9 +1,6 @@
 import json
-import os
-import re
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 from threading import Thread
 
@@ -30,21 +27,11 @@ class CameraController:
             return self.snapshot()
         self.reset()
         self.state.update(status='starting',message='Starting camera...')
-        launch = (
-            'import sys\nfrom pathlib import Path\nimport demo\n'
-            'fallback=Path(sys.argv[1])\n'
-            'if not demo.WEIGHTS.is_file() and fallback.is_file():\n'
-            '    demo.WEIGHTS=fallback\n'
-            'demo.main(view_commands=sys.stdin)\n'
-        )
-        fallback = self.root/'weights/gesture_cnn_120f_7class.pt'
-        env = os.environ.copy()
-        env.setdefault('MPLCONFIGDIR',str(Path(tempfile.gettempdir())/'gesture-controller-cache'))
-        env['PYTHONDONTWRITEBYTECODE'] = '1'
+        launch = 'import sys, demo; demo.main(view_commands=sys.stdin)'
         try:
-            process = subprocess.Popen([sys.executable,'-u','-c',launch,str(fallback)],
+            process = subprocess.Popen([sys.executable,'-u','-c',launch],
                 cwd=self.root,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,text=True,bufsize=1,env=env)
+                stderr=subprocess.STDOUT,text=True,bufsize=1)
         except OSError:
             self.state.update(status='error',message='Could not start demo.py.')
             return self.snapshot()
@@ -72,9 +59,8 @@ class CameraController:
 
             if text in ('CAMERA READY','GESTURE NAV','D=DEFAULT | SPACE=PAUSE | W=FRAMES | Q=QUIT'):
                 self.state.update(status='running',message='Running')
-            event = re.match(r'^EVENT(?: #\d+)?: (.+?)(?: \||$)',text)
-            if event:
-                gesture = event.group(1)
+            if text.startswith('EVENT') and ': ' in text:
+                gesture=text.split(': ',1)[1].split(' |',1)[0]
                 result = self.on_event(gesture)
                 self.state.update(last_event=gesture,last_action={
                     'status':result['status'],'message':result['message']})
@@ -110,16 +96,9 @@ class CameraController:
             try:
                 process.stdin.write('{"command":"stop"}\n')
                 process.stdin.flush()
-                process.wait(timeout=1)
+                process.wait(timeout=2)
             except (OSError,ValueError,subprocess.TimeoutExpired):
-                try:
-                    process.terminate()
-                    process.wait(timeout=3)
-                except ProcessLookupError:
-                    pass
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
+                process.terminate()
         if process and process.stdin:
             process.stdin.close()
         return self.snapshot()
