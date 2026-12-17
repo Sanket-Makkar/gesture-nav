@@ -53,13 +53,13 @@ Key Files (for functionality) include:
   we disable it in demo.py and mapping.py. More detail performance information about 
   this class could be found in the report.
 
-    # you can then link these to key presses, shortcuts, and more. 
-    # My preferred setting is all keypresses, with:
-    # Swipe left --> left
-    # Swipe Right --> right
-    # Swipe Up --> up
-    # Swipe Down --> down
-    # Open Twice --> space.
+  you can then link these to key presses, shortcuts, and more. 
+  My preferred setting is all keypresses, with:
+  Swipe left --> left
+  Swipe Right --> right
+  Swipe Up --> up
+  Swipe Down --> down
+  Open Twice --> space.
 
   The keymap currently only being tested on MacOS, please 
   allow the camera permission and add permision for the 
