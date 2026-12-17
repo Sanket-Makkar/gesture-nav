@@ -37,6 +37,8 @@ Key Files (for functionality) include:
     # "Swipe Up"
     # "Swipe Down"
 
+    For "Grab", since it causing too much conflicts and mismatching in real run, and for demostration purpose, we disable it in demo.py. More detail performance information about this class could be found in the report.
+
     # you can then link these to key presses, shortcuts, and more. 
     # My preferred setting is all keypresses, with:
     # Swipe left --> left
@@ -45,11 +47,14 @@ Key Files (for functionality) include:
     # Swipe Down --> down
     # Open Twice --> space.
 
-    The keymap currently only being tested on MacOS
+    The keymap currently only being tested on MacOS, please allow the camera permission and add permision for the app you are launching the code (vscode or terminal, cmd, etc.)System Settings → Privacy & Security → Accessibility
 
-## What you will see on using mapping.py
+    you could follow the setup in screenshot bellow to setup the keybind. For more advanced keybind, you may refer to the MacOS system shotcut.
+
+## What you will see on using mapping.py and example keybind
 <img width="842" height="623" alt="Screenshot 2026-12-16 at 7 26 37 PM" src="https://github.com/user-attachments/assets/2e4f3acf-8cf9-47d2-a82f-7a7c76293079" />
 
+![alt text](image.png)
 
 Select enable control, start camera, and to use when browsing on your mac click back to the page and then "mini view". I recommend putting your hand as below for default position.
 <img width="842" height="445" alt="Screenshot 2026-12-16 at 7 28 24 PM" src="https://github.com/user-attachments/assets/1e698889-0f1f-48bd-848e-470e8d16852b" />
