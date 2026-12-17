@@ -1,6 +1,6 @@
 # Gesture Navigation
 
-Lightweight dynamic hand gesture recognition for real-time touchless app navigation.
+Lightweight dynamic hand gesture recognition for real-time touchless app navigation. 
 
 ## Architecture
 
@@ -11,18 +11,55 @@ Webcam -> MediaPipe -> Sliding Window -> Temporal CNN -> Prediction
 - model.py: Neural network architecture and factories
 - landmarker.py: MediaPipe landmark extraction
 - runtime.py: Inference pipeline
-- demo.py: Standalone webcam demonstration
+- demo.py: Standalone webcam demonstration (& contains harness used externally)
 - train.ipynb: Offline training and evaluation
-
+- mapping.py: full user experience
+  
 ## Setup
-
     python3.12 -m venv .venv
     source .venv/bin/activate
     pip install -r requirements.txt
 
 ## Run
+    # demo alone just to see predictions
+    python3 demo.py
 
-    python demo.py
+    # to experience the application
+    python3 mapping.py
+    # this will cause locally run web-app to pop up on http://127.0.0.1:5050
+    # when you see this web app you will be presented with a configurable shortcut set
+    
+    # usable signals include:
+    # "Swipe Left"
+    # "Swipe Right"
+    # "Open Twice"
+    # "Swipe Up"
+    # "Swipe Down"
+
+    # you can then link these to key presses, shortcuts, and more. 
+    # My preferred setting is all keypresses, with:
+    # Swipe left --> left
+    # Swipe Right --> right
+    # Swipe Up --> up
+    # Swipe Down --> down
+    # Open Twice --> space.
+
+## What you will see on using mapping.py
+<img width="842" height="623" alt="Screenshot 2026-12-16 at 7 26 37 PM" src="https://github.com/user-attachments/assets/2e4f3acf-8cf9-47d2-a82f-7a7c76293079" />
+
+
+Select enable control, start camera, and to use when browsing on your mac click back to the page and then "mini view". I recommend putting your hand as below for default position.
+<img width="842" height="445" alt="Screenshot 2026-12-16 at 7 28 24 PM" src="https://github.com/user-attachments/assets/1e698889-0f1f-48bd-848e-470e8d16852b" />
+
+For Swipe Up, Down, Left Right, Open Twice I recommend making the motions below:
+<img width="842" height="445" alt="Screenshot 2026-12-16 at 7 29 52 PM" src="https://github.com/user-attachments/assets/fb507899-480b-4794-b72b-6211552d49f3" />
+
+<img width="842" height="445" alt="Screenshot 2026-12-16 at 7 30 15 PM" src="https://github.com/user-attachments/assets/83e5db41-299c-48d0-a08e-7031ae1ca81d" />
+
+<img width="842" height="445" alt="Screenshot 2026-12-16 at 7 30 45 PM" src="https://github.com/user-attachments/assets/3a0941f4-a9e6-4361-8457-871127b04371" />
+
+<img width="842" height="445" alt="Screenshot 2026-12-16 at 7 31 09 PM" src="https://github.com/user-attachments/assets/eb4780bc-8eff-4a8d-ba30-1f37d02c532e" />
+
 
 ## Device Selection
 
@@ -31,10 +68,10 @@ Webcam -> MediaPipe -> Sliding Window -> Temporal CNN -> Prediction
 
 Press q to quit.
 
-MediaPipe weights are downloaded automatically.
-The gesture classifier loads weights/gesture_cnn.pt if available.
-Without trained weights, gesture predictions are meaningless.
+We load the weights (relatively light download) in weights/... - there is a single .pt file.
 
 ## Training
-
 Use train.ipynb locally or in Google Colab.
+  <img width="842" height="445" alt="Screenshot 2026-12-16 at 7 32 07 PM" src="https://github.com/user-attachments/assets/b1aeb0a3-cc0c-4416-bcc7-bf4421fcaf29" />
+
+Note that some 
