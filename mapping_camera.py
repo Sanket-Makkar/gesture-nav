@@ -6,7 +6,7 @@ from threading import Thread
 
 from mapping_actions import ValidationError
 
-
+# camera process and status
 class CameraController:
     def __init__(self,root,on_event):
         self.root = Path(root)
@@ -21,7 +21,7 @@ class CameraController:
     def snapshot(self):
         return dict(self.state)
 
-    # start demo.py as a separate process
+    # start demopy as a separate process
     def start(self):
         if self.process and self.process.poll() is None:
             return self.snapshot()
@@ -87,7 +87,7 @@ class CameraController:
         self.state.update(view_pending=True,view_error='')
         return self.snapshot()
 
-
+    # stop camera and close process
     def stop(self):
         process=self.process
         self.process = None

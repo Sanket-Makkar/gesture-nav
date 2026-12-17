@@ -41,6 +41,8 @@ def check_rows(rows):
     return result
 
 
+
+# save and load mapping profiles
 class Settings:
     def __init__(self,path):
         self.path=Path(path)
@@ -82,6 +84,7 @@ class Settings:
         self.active=number
         self.write()
         return self.current()
+
 
 
 # run a gesture or test it manually
@@ -169,6 +172,7 @@ class GestureHandler:
                 'test_result':self.test_result}
 
 
+
 # flask routes for the page
 def create_app(config_path=CONFIG,controller=None):
     app = Flask(__name__,static_folder=None)
@@ -178,7 +182,7 @@ def create_app(config_path=CONFIG,controller=None):
     app.handler=handler
     app.camera=camera
 
-
+    # router
     @app.errorhandler(ValidationError)
     def bad_input(error):
         return jsonify(error=str(error)),400
@@ -214,7 +218,6 @@ def create_app(config_path=CONFIG,controller=None):
     def test():
         data = request.get_json(silent=True) or {}
         return jsonify(handler.launch(data.get('gesture'),data.get('delay_ms',0)))
-
     @app.delete('/api/test')
     def cancel_test():
         return jsonify(handler.cancel())
@@ -238,16 +241,19 @@ def create_app(config_path=CONFIG,controller=None):
         return jsonify(camera.set_view(data.get('mode')))
     return app
 
+
+
 # main
 if __name__=='__main__':
     parser=argparse.ArgumentParser()
-    parser.add_argument('--port',type=int,default=5050)
+    parser.add_argument('--port',type=int,default=5050) #port
     args=parser.parse_args()
     app=create_app()
     handler=app.handler
     camera=app.camera
+
     try:
-        app.run(host='127.0.0.1',port=args.port,use_reloader=False)
+        app.run(host='127.0.0.1',port=args.port,use_reloader=False) #address
     finally:
         camera.stop()
         handler.cancel()

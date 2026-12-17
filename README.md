@@ -11,10 +11,10 @@ Webcam -> MediaPipe -> Sliding Window -> Temporal CNN -> Prediction
 Key Files (for functionality) include:
 - model.py: Neural network architecture and factories
 - landmarker.py: MediaPipe landmark extraction
-- runtime.py: Inference pipeline
 - demo.py: Standalone webcam demonstration (& contains harness used externally)
 - train.ipynb: Offline training and evaluation
-- mapping.py: full user experience
+- prepare_data_2.ipynb: dataset preparing and preprocessing into landmarks
+- mapping.py: full user experience, entry to launch key mapping with camera
   
 ## Setup
     python3.12 -m venv .venv
@@ -45,6 +45,8 @@ Key Files (for functionality) include:
     # Swipe Down --> down
     # Open Twice --> space.
 
+    The keymap currently only being tested on MacOS
+
 ## What you will see on using mapping.py
 <img width="842" height="623" alt="Screenshot 2026-12-16 at 7 26 37 PM" src="https://github.com/user-attachments/assets/2e4f3acf-8cf9-47d2-a82f-7a7c76293079" />
 
@@ -72,5 +74,7 @@ Press q to quit.
 
 We load the weights (relatively light download) in weights/... - there is a single .pt file.
 
-## Training
+## Data and Training
 Use train.ipynb locally or in Google Colab.
+Use prepare_data_2.ipynb to get dataset prepared, notice that raw dataset take 22GB storage and hours to run.
+If decide to run, notebook will create a extra folder gesture-nav-data in current repository which store dataset and extracted features for trainning.

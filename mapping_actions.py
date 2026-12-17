@@ -7,7 +7,7 @@ from threading import Timer
 class ValidationError(ValueError):
     pass
 
-
+# setup keys and add special keys
 KEYS = set(string.ascii_lowercase + string.digits + "`-=[]\\;',./")
 KEYS.update({'left','right','up','down','enter','space','tab','esc','backspace',
              'delete','home','end','pageup','pagedown','command','ctrl','alt',
@@ -17,6 +17,7 @@ MODS = {'command','ctrl','alt','shift'}
 ALIASES={'cmd':'command','option':'alt','control':'ctrl','return':'enter','escape':'esc'}
 
 
+# check key name
 def key_name(value):
     if not isinstance(value,str):
         raise ValidationError('Enter a key')
@@ -41,13 +42,13 @@ def key_and_time(value):
         raise ValidationError('Hold time must be 1 to 30000 ms')
     return key_name(parts[0]),ms
 
-
+# check action type and value
 def check_action(action):
     if not isinstance(action,dict):
         raise ValidationError('Choose an action')
     kind = action.get('type')
     value=action.get('value')
-
+    # check map key type
     if kind == 'key':
         key,ms = key_and_time(value)
         value = key if not ms else f'{key} + {ms}'
@@ -67,7 +68,7 @@ def check_action(action):
         raise ValidationError('Unknown action type')
     return {'type':kind,'value':value}
 
-
+# text for action result
 def describe_action(action):
     kind = action['type']
     value=action['value']
@@ -142,7 +143,8 @@ class ActionController:
             Quartz.CGEventPost(Quartz.kCGHIDEventTap,event)
             remaining-=step
             time.sleep(0.05)
-
+            
+    # run keyboard or mouse action
     def execute(self,action):
         p = self.get_backend()
         kind = action['type']
