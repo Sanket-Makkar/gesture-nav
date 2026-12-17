@@ -56,7 +56,7 @@ Key Files (for functionality) include:
   you can then link these to key presses, shortcuts, and more. 
   My preferred setting is all keypresses, with:
   
-  Swipe left --> left
+  Swipe Left --> left
   
   Swipe Right --> right
   
