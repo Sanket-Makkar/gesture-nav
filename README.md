@@ -27,7 +27,7 @@ Key Files (for functionality) include:
 - README.md: Project description and instructions to run
   
 ## Setup
-    python3.12 -m venv .venv
+    python3.11 -m venv .venv
     source .venv/bin/activate
     pip install -r requirements.txt
 
