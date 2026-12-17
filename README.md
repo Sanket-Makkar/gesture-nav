@@ -8,6 +8,7 @@ Webcam -> MediaPipe -> Sliding Window -> Temporal CNN -> Prediction
 
 ## Project Structure
 
+Key Files (for functionality) include:
 - model.py: Neural network architecture and factories
 - landmarker.py: MediaPipe landmark extraction
 - runtime.py: Inference pipeline
