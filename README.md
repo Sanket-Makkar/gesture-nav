@@ -66,6 +66,8 @@ Key Files (for functionality) include:
   
   Open Twice --> space.
 
+  **PLEASE HIT Save mappings BUTTON TO USE THOSE MAPPINGS**
+
   The keymap currently only being tested on MacOS, please 
   allow the camera permission and add permision for the 
   app you are launching the code (vscode or terminal, cmd, etc.)
